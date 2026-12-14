@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <map>
 #include <optional>
 #include <variant>
@@ -304,7 +305,15 @@ struct MockCuptiActivityBuffer {
 // flush for real.
 class CallbackCuptiActivityApi : public CuptiActivityApi {
  public:
+  using CuptiActivityApi::acquireWaitLimit_;
   using CuptiActivityApi::canRejectBuffer_;
+  using State = CuptiActivityApi::LifecycleState;
+
+  // Puts a fresh object in TeardownPending without any CUPTI call.
+  void armTeardownForTest() {
+    ASSERT_TRUE(tryTransition(lifecycleState(), State::InUse));
+    ASSERT_TRUE(tryTransition(State::InUse, State::TeardownPending));
+  }
 
   std::pair<uint8_t*, size_t> requestBuffer(
       uint8_t* buffer = nullptr,
@@ -449,6 +458,108 @@ TEST(CuptiActivityApiTest, ClearsCompletedBuffers) {
   // buffers to flush. It still has to drop the completed one.
   cupti.clearActivities();
   EXPECT_EQ(cupti.activityBuffers(), nullptr);
+}
+
+// The start of the next trace takes back a teardown that no CUDA API exit has
+// claimed yet, so that exit can no longer finalize CUPTI inside the trace.
+TEST(CuptiActivityApiTest, AcquireCancelsPendingTeardown) {
+  CallbackCuptiActivityApi cupti;
+  cupti.armTeardownForTest();
+  EXPECT_TRUE(cupti.acquire());
+
+  EXPECT_EQ(cupti.lifecycleState(), CallbackCuptiActivityApi::State::InUse);
+  EXPECT_FALSE(cupti.tryBeginFinalize());
+}
+
+// toggleCollectionDynamic() reaches enableCuptiActivities() with no profiler
+// lock. It must not cancel a teardown or claim CUPTI for a trace that ended.
+TEST(CuptiActivityApiTest, EnableDoesNotCancelPendingTeardown) {
+  CallbackCuptiActivityApi cupti;
+  cupti.enableCuptiActivities({});
+
+  EXPECT_EQ(cupti.lifecycleState(), CallbackCuptiActivityApi::State::Idle);
+
+  cupti.armTeardownForTest();
+  cupti.enableCuptiActivities({});
+
+  EXPECT_EQ(
+      cupti.lifecycleState(), CallbackCuptiActivityApi::State::TeardownPending);
+  EXPECT_TRUE(cupti.tryBeginFinalize());
+
+  cupti.finishFinalize();
+}
+
+// Several threads can exit a CUDA API while a teardown is armed. Only the
+// first may finalize.
+TEST(CuptiActivityApiTest, FinalizeIsClaimedOnce) {
+  CallbackCuptiActivityApi cupti;
+  cupti.armTeardownForTest();
+
+  EXPECT_TRUE(cupti.tryBeginFinalize());
+  EXPECT_FALSE(cupti.tryBeginFinalize());
+
+  cupti.finishFinalize();
+
+  EXPECT_FALSE(cupti.tryBeginFinalize());
+}
+
+// A new trace that finds cuptiFinalize running in another thread's callback
+// waits for it, and wakes up when it is done.
+TEST(CuptiActivityApiTest, AcquireWaitsForRunningFinalize) {
+  CallbackCuptiActivityApi cupti;
+  // Long enough that giving up cannot stand in for a wakeup.
+  cupti.acquireWaitLimit_ = std::chrono::seconds(60);
+  cupti.armTeardownForTest();
+
+  ASSERT_TRUE(cupti.tryBeginFinalize());
+
+  auto acquirer =
+      std::async(std::launch::async, [&] { return cupti.acquire(); });
+
+  ASSERT_TRUE(
+      cupti.waitForStateWaitCountForTesting(1, std::chrono::seconds(10)));
+
+  // The acquirer now sleeps on a state that only this thread changes.
+  EXPECT_EQ(
+      acquirer.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  EXPECT_EQ(
+      cupti.lifecycleState(), CallbackCuptiActivityApi::State::Finalizing);
+
+  cupti.finishFinalize();
+
+  // The limit only stops a hang: a woken acquirer returns at once.
+  ASSERT_EQ(
+      acquirer.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+      << "acquire() did not wake up";
+  EXPECT_TRUE(acquirer.get());
+  EXPECT_EQ(cupti.lifecycleState(), CallbackCuptiActivityApi::State::InUse);
+}
+
+// A cuptiFinalize that does not finish must not hang the application: the
+// start of the next trace gives up, leaves the state alone, and a later trace
+// can still get CUPTI.
+TEST(CuptiActivityApiTest, AcquireGivesUpWhenFinalizeDoesNotFinish) {
+  CallbackCuptiActivityApi cupti;
+  cupti.acquireWaitLimit_ = std::chrono::milliseconds(50);
+  cupti.armTeardownForTest();
+  ASSERT_TRUE(cupti.tryBeginFinalize());
+
+  auto acquirer =
+      std::async(std::launch::async, [&] { return cupti.acquire(); });
+  ASSERT_EQ(
+      acquirer.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+      << "acquire() did not give up";
+  EXPECT_FALSE(acquirer.get());
+  EXPECT_EQ(
+      cupti.lifecycleState(), CallbackCuptiActivityApi::State::Finalizing);
+  // A trace that did not acquire must not release either.
+  cupti.release();
+  EXPECT_EQ(
+      cupti.lifecycleState(), CallbackCuptiActivityApi::State::Finalizing);
+
+  cupti.finishFinalize();
+  EXPECT_TRUE(cupti.acquire());
+  EXPECT_EQ(cupti.lifecycleState(), CallbackCuptiActivityApi::State::InUse);
 }
 
 // Common setup / teardown and helper functions
