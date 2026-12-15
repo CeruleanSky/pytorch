@@ -2833,6 +2833,9 @@ class CpuTritonKernelCache:
         kernel_symbol: str,
         signature: dict[str, Any],
         num_cpu_threads: int = 1,
+        def_args: list[str] | None = None,
+        kernel_config: dict[str, Any] | None = None,
+        inductor_meta: dict[str, Any] | None = None,
     ) -> None:
         out_dir = split_aot_inductor_output_path(config.aot_inductor.output_path)[0]
         _, kernel_so_path = write(
@@ -2847,6 +2850,9 @@ class CpuTritonKernelCache:
             "kernel_symbol": kernel_symbol,
             "signature": signature,
             "num_cpu_threads": num_cpu_threads,
+            "def_args": def_args,
+            "config": kernel_config,
+            "inductor_meta": inductor_meta,
         }
 
     @classmethod

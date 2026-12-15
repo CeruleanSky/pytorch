@@ -10,7 +10,7 @@ import os
 import sys
 import textwrap
 from itertools import chain, count
-from typing import Any, Literal, TYPE_CHECKING
+from typing import Any, cast, Literal, TYPE_CHECKING
 
 import sympy
 
@@ -68,6 +68,7 @@ if TYPE_CHECKING:
 
     from ..graph import GraphLowering
     from ..runtime.hints import TritonMeta
+    from ..runtime.triton_heuristics import InductorMeta
 
     # At most, the list nesting can go one layer deep.
     _OUTPUT_ARGS_TYPE = list[str | None | list[str | None]]
@@ -88,6 +89,27 @@ class DualWrapperCodeLine(WrapperLine):
         code.splice_aot(self.aot_code)
 
 
+# Maps Triton CPU scalar signature types to the exact C++ types expected by
+# `triton.backends.cpu.driver.ty_to_cpp` and `run_from_nativert`.
+_TRITON_CPU_SCALAR_TY_TO_CPP: dict[str, str] = {
+    "i1": "int32_t",
+    "i8": "int8_t",
+    "i16": "int16_t",
+    "i32": "int32_t",
+    "i64": "int64_t",
+    "u1": "uint32_t",
+    "u8": "uint8_t",
+    "u16": "uint16_t",
+    "u32": "uint32_t",
+    "u64": "uint64_t",
+    "fp16": "float",
+    "bf16": "float",
+    "fp32": "float",
+    "f32": "float",
+    "fp64": "double",
+}
+
+
 @dataclasses.dataclass
 class DeferredCpuTritonCallWrapper:
     """CPU counterpart of DeferredTritonCallWrapper in cpp_wrapper_gpu.py.
@@ -105,12 +127,16 @@ class DeferredCpuTritonCallWrapper:
     triton_meta: TritonMeta | None = None
     inductor_meta: dict[str, Any] | None = None
 
-    def _get_cpp_param_type(self, name: str, arg_type: Any) -> str:
+    def _get_cpp_param_type(
+        self, name: str, arg_type: Any, signature: dict[str, Any] | None = None
+    ) -> str:
         if isinstance(arg_type, torch_dtype):
             return f"const {name}_type_& {name}"
         elif issubclass(arg_type, (SymbolicCallArg, sympy.Expr, int)):
             return f"int64_t {name}"
         elif arg_type is float:
+            if signature and signature.get(name) == "fp64":
+                return f"double {name}"
             return f"float {name}"
         elif arg_type is bool:
             return f"bool {name}"
@@ -119,49 +145,62 @@ class DeferredCpuTritonCallWrapper:
                 f"Unexpected arg type {arg_type} for CPU triton wrapper arg '{name}'"
             )
 
-    def _resolve_arg_names(
+    def _resolve_wrapper_args(
         self,
-    ) -> tuple[list[str], list[str], list[str]]:
-        """Return (wrapper_arg_names, kernel_arg_names, grid_arg_names).
+        info: dict[str, Any],
+    ) -> tuple[list[str], list[Any], dict[str, Any]]:
+        """Return (def_args, arg_types, inductor_meta) for the C++ wrapper.
 
-        Wrapper args exclude *declared* constexpr (the call site doesn't pass
-        them); kernel args additionally exclude *value-specialized* constexpr
-        (baked into the binary). Grid args are appended for `run_from_nativert`.
+        Mirrors `DeferredTritonCallWrapper.generate` in `cpp_wrapper_gpu.py`:
+        `def_args` comes from the compiled Triton launcher so both user-defined
+        and Inductor-generated CPU Triton kernels (e.g., `XBLOCK`/config kwargs,
+        optional `None` args, `extra_launcher_args`) match `self.arg_types`.
         """
-        from torch._inductor.codecache import CpuTritonKernelCache
-
-        info = CpuTritonKernelCache.get(self.kernel_name)
-        if info is None:
-            raise AssertionError(
-                f"CpuTritonKernelCache not populated for {self.kernel_name}"
+        inductor_meta = info.get("inductor_meta") or self.inductor_meta or {}
+        def_args = info.get("def_args")
+        if def_args is None:
+            signature = info["signature"]
+            declared_constexpr_names = OrderedSet(
+                inductor_meta.get("declared_constexpr_names", [])
             )
-        signature = info["signature"]
-        declared_constexpr_names = OrderedSet(
-            (self.inductor_meta or {}).get("declared_constexpr_names", [])
-        )
-        wrapper_arg_names = [
-            name for name in signature if name not in declared_constexpr_names
-        ]
-        kernel_arg_names = [name for name, ty in signature.items() if ty != "constexpr"]
-        grid_arg_names = list((self.inductor_meta or {}).get("extra_launcher_args", []))
-        return wrapper_arg_names + grid_arg_names, kernel_arg_names, grid_arg_names
+            extra_launcher_args = list(inductor_meta.get("extra_launcher_args", []))
+            def_args = [
+                name for name in signature if name not in declared_constexpr_names
+            ] + extra_launcher_args
+        else:
+            def_args = list(def_args)
+
+        arg_types = list(self.arg_types)
+        if "extra_launcher_args" in inductor_meta and len(def_args) > len(arg_types):
+            extra_count = len(inductor_meta["extra_launcher_args"])
+            if len(def_args) != len(arg_types) + extra_count:
+                raise AssertionError(
+                    "expected len(def_args) == len(arg_types) + "
+                    f"len(extra_launcher_args), got {len(def_args)} vs "
+                    f"{len(arg_types)} + {extra_count}"
+                )
+            arg_types = arg_types + [SymbolicCallArg] * extra_count
+
+        return def_args, arg_types, inductor_meta
 
     def _write_wrapper_signature(
         self,
         prefix: IndentedBuffer,
         wrapper_arg_names: list[str],
+        arg_types: list[Any],
+        signature: dict[str, Any],
     ) -> None:
         # `cubin_dir_` name reused from GPU so the same AOTI runtime member feeds both.
-        if len(wrapper_arg_names) != len(self.arg_types):
+        if len(wrapper_arg_names) != len(arg_types):
             raise AssertionError(
                 (
                     wrapper_arg_names,
-                    self.arg_types,
+                    arg_types,
                 )
             )
         template_types = [
             f"typename {name}_type_"
-            for name, arg_type in zip(wrapper_arg_names, self.arg_types)
+            for name, arg_type in zip(wrapper_arg_names, arg_types)
             if isinstance(arg_type, torch_dtype)
         ]
         if V.graph.aot_mode:
@@ -170,8 +209,8 @@ class DeferredCpuTritonCallWrapper:
             prefix.writeline(f"template <{', '.join(template_types)}>")
 
         param_lines = [
-            self._get_cpp_param_type(name, arg_type)
-            for name, arg_type in zip(wrapper_arg_names, self.arg_types)
+            self._get_cpp_param_type(name, arg_type, signature)
+            for name, arg_type in zip(wrapper_arg_names, arg_types)
         ]
         if V.graph.aot_mode:
             param_lines.append("kernels_type_& kernels_")
@@ -185,6 +224,44 @@ class DeferredCpuTritonCallWrapper:
                 comma = "," if i < len(param_lines) - 1 else ""
                 prefix.writeline(f"{param}{comma}")
         prefix.writeline("){")
+
+    def _generate_grid(
+        self,
+        prefix: IndentedBuffer,
+        inductor_meta: dict[str, Any],
+        info: dict[str, Any],
+    ) -> None:
+        kernel_config = info.get("config")
+        if kernel_config is not None and "grid_type" in inductor_meta:
+            from ..runtime.triton_heuristics import GridExpr
+
+            grid = GridExpr.from_meta(
+                cast("InductorMeta", inductor_meta), kernel_config, mode="cpp"
+            )
+            for line in grid.prefix:
+                prefix.writeline(line)
+            prefix.splice(
+                f"""\
+                uint32_t grid_0 = static_cast<uint32_t>({grid.x_grid});
+                uint32_t grid_1 = static_cast<uint32_t>({grid.y_grid});
+                uint32_t grid_2 = static_cast<uint32_t>({grid.z_grid});
+                if (grid_0 == 0 || grid_1 == 0 || grid_2 == 0) return;
+                """
+            )
+            return
+
+        grid_arg_names = list(inductor_meta.get("extra_launcher_args", []))
+        grid_x = grid_arg_names[0] if len(grid_arg_names) > 0 else "1"
+        grid_y = grid_arg_names[1] if len(grid_arg_names) > 1 else "1"
+        grid_z = grid_arg_names[2] if len(grid_arg_names) > 2 else "1"
+        prefix.splice(
+            f"""\
+            uint32_t grid_0 = static_cast<uint32_t>({grid_x});
+            uint32_t grid_1 = static_cast<uint32_t>({grid_y});
+            uint32_t grid_2 = static_cast<uint32_t>({grid_z});
+            if (grid_0 == 0 || grid_1 == 0 || grid_2 == 0) return;
+            """
+        )
 
     def _generate_load_kernel(
         self,
@@ -215,38 +292,41 @@ class DeferredCpuTritonCallWrapper:
     def _generate_launch(
         self,
         prefix: IndentedBuffer,
-        kernel_arg_names: list[str],
-        grid_arg_names: list[str],
+        wrapper_arg_names: list[str],
         signature: dict[str, Any],
         num_cpu_threads: int = 1,
     ) -> None:
         # The launcher uses literal `args[i]` indices over the *original*
-        # signature, so constexpr slots must be padded (nullptr) to keep
-        # non-constexpr args at the expected positions.
+        # signature, so constexpr and omitted (`None`) slots must be padded
+        # with nullptr to keep live args at the expected positions.
         kernel_member = f"kernels_.{self.kernel_name}_kernel_fn"
         launcher_member = f"kernels_.{self.kernel_name}_launcher_fn"
+        wrapper_arg_set = OrderedSet(wrapper_arg_names)
 
         args_array_entries: list[str] = []
-        for name, ty in signature.items():
-            if ty == "constexpr":
+        for idx, (name, ty) in enumerate(signature.items()):
+            if ty == "constexpr" or name not in wrapper_arg_set:
                 args_array_entries.append("nullptr")
             elif isinstance(ty, str) and ty.startswith("*"):
                 args_array_entries.append(f"{name}.data_ptr()")
             else:
-                args_array_entries.append(f"&{name}")
+                cpp_ty = _TRITON_CPU_SCALAR_TY_TO_CPP.get(ty)
+                if cpp_ty is not None:
+                    local_name = f"_triton_arg_{idx}"
+                    prefix.writeline(
+                        f"{cpp_ty} {local_name} = static_cast<{cpp_ty}>({name});"
+                    )
+                    args_array_entries.append(f"&{local_name}")
+                else:
+                    args_array_entries.append(f"&{name}")
         args_arr_str = ", ".join(args_array_entries)
-
-        # Grid args are int64_t in the wrapper but the launcher ABI is uint32_t.
-        grid_x = grid_arg_names[0] if len(grid_arg_names) > 0 else "1"
-        grid_y = grid_arg_names[1] if len(grid_arg_names) > 1 else "1"
-        grid_z = grid_arg_names[2] if len(grid_arg_names) > 2 else "1"
 
         prefix.splice(f"""
             void* args_arr[] = {{ {args_arr_str} }};
             {launcher_member}(
-                static_cast<uint32_t>({grid_x}),
-                static_cast<uint32_t>({grid_y}),
-                static_cast<uint32_t>({grid_z}),
+                grid_0,
+                grid_1,
+                grid_2,
                 /*num_cpu_threads=*/{num_cpu_threads},
                 args_arr,
                 {kernel_member});
@@ -266,11 +346,12 @@ class DeferredCpuTritonCallWrapper:
 
         signature = info["signature"]
         num_cpu_threads = info["num_cpu_threads"]
-        wrapper_arg_names, kernel_arg_names, grid_arg_names = self._resolve_arg_names()
+        wrapper_arg_names, arg_types, inductor_meta = self._resolve_wrapper_args(info)
 
         prefix = wrapper.prefix
-        self._write_wrapper_signature(prefix, wrapper_arg_names)
+        self._write_wrapper_signature(prefix, wrapper_arg_names, arg_types, signature)
         with prefix.indent():
+            self._generate_grid(prefix, inductor_meta, info)
             self._generate_load_kernel(
                 prefix,
                 info["kernel_so_path"],
@@ -279,8 +360,7 @@ class DeferredCpuTritonCallWrapper:
             )
             self._generate_launch(
                 prefix,
-                kernel_arg_names,
-                grid_arg_names,
+                wrapper_arg_names,
                 signature,
                 num_cpu_threads=num_cpu_threads,
             )
