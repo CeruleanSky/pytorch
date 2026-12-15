@@ -8271,6 +8271,22 @@ for dtype in (torch.int32, torch.int64):
 
         self.common(fn, (torch.arange(6, dtype=torch.float32),))
 
+    def test_as_strided_on_view_of_unrealized_buffer(self):
+        # https://github.com/pytorch/pytorch/issues/209017
+        # as_strided indexes the storage of the view's base, so a view of a
+        # not-yet-realized buffer must not be copied into a buffer of its own.
+        def fn(x):
+            n = x.size(0)
+            a = x.expand(n, n).as_strided((n,), (1,))
+            b = x.expand(n, n).as_strided((n - 1,), (1,), 1)
+            x.add_(1)
+            y = x * 2
+            c = y[1:].as_strided((n - 1,), (1,), 0)
+            d = y[n - 1 :].as_strided((1,), (1,))
+            return a.clone(), b.clone(), c + 1, d + 1
+
+        self.common(fn, (torch.arange(8, dtype=torch.float32),))
+
     def test_as_strided_past_input_extent(self):
         # A graph input aliasing a larger storage may legitimately be
         # as_strided'd past its own extent: Inductor rebases the storage-relative

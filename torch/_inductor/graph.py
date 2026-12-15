@@ -2212,9 +2212,12 @@ class GraphLowering(torch.fx.Interpreter):
             # with infallible strides.
             # 2: as_strided ops, we need to make sure its input has same size/stride with
             # eager model to align with eager behavior.
-            as_strided_ops = [
+            storage_indexing_ops = [
                 torch.ops.aten.as_strided.default,
                 torch.ops.aten.as_strided_.default,
+            ]
+            as_strided_ops = [
+                *storage_indexing_ops,
                 torch.ops.aten.as_strided_scatter.default,
                 torch.ops.aten.resize.default,
                 torch.ops.aten.resize_as.default,
@@ -2241,6 +2244,26 @@ class GraphLowering(torch.fx.Interpreter):
             ):
                 # Realize so that outputs are correctly aliased
                 result.realize()
+
+            # as_strided indexes the storage of its input, which for a view is the
+            # storage of the view's base. Realize the base and view it, instead of
+            # letting the stride fix-up below copy the view into a new buffer: a copy
+            # of an expanded or sliced view does not hold the base's storage.
+            if (
+                isinstance(result, TensorBox)
+                and isinstance(result.data, ir.BaseView)
+                and not ir.is_storage_and_layout(result)
+                and any(user.target in storage_indexing_ops for user in n.users)
+                and isinstance(base := result.data.unwrap_view(), ir.StorageBox)
+                and not isinstance(base.data, ir.ExternKernelAlloc)
+            ):
+                base.realize()
+                try:
+                    result.data = ir.ExternKernel.convert_to_reinterpret_view(
+                        result.data
+                    )
+                except NotImplementedError:
+                    pass
 
             if (is_output or is_input_for_as_strided) and isinstance(
                 n.meta.get("val"), torch.Tensor
