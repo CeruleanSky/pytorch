@@ -3995,8 +3995,14 @@ class SIMDScheduling(BaseScheduling):
                     f"the mix-order reduction has a scheduled split size, but {bufname} "
                     "is not a partials buffer of a scheduled finalize"
                 )
-            elif not partials.stored_by(subnode._body, bufname):
+            elif not V.graph.sizevars.statically_known_equals(
+                sympy_product(subnode._sizes[1]), numel
+            ):
                 # See Note [Mix-order partials buffers] in scheduler.py.
+                raise AssertionError(
+                    f"expected a loop body of {subnode.get_name()} over all rows"
+                )
+            elif not partials.stored_by(subnode._body, bufname):
                 raise AssertionError(
                     f"the loops of {subnode.get_name()} do not store its partial sums "
                     "in the order that its finalize reads them"
