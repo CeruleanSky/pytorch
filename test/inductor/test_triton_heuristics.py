@@ -982,6 +982,338 @@ class TestTritonHeuristics(TestCase):
 
         self.assertEqual(configs("*bf16"), configs("*fp32"))
 
+    def test_prepare_reduction_autotune_hook_and_strict_options(self):
+        import tempfile
+
+        from torch._inductor.runtime import triton_heuristics
+        from torch._inductor.runtime.hints import (
+            DeviceProperties,
+            HeuristicType,
+            ReductionHint,
+        )
+
+        fake_dev = DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=132,
+            cc=90,
+            major=9,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=2048,
+            max_threads_per_block=1024,
+            warp_size=32,
+        )
+        seen = []
+        extra_cfg = triton.Config(
+            {"XBLOCK": 4, "R0_BLOCK": 64}, num_warps=4, num_stages=1
+        )
+
+        class FakePlugin(triton_heuristics.CachingAutotunerPlugin):
+            @classmethod
+            def prepare_reduction_autotune(
+                cls,
+                fn,
+                *,
+                size_hints,
+                configs,
+                inductor_meta,
+                triton_meta,
+                heuristic_type,
+            ):
+                seen.append(
+                    (
+                        fn.__name__,
+                        heuristic_type,
+                        len(configs),
+                        inductor_meta.get("has_welford"),
+                    )
+                )
+                return [*configs, extra_cfg], {
+                    **inductor_meta,
+                    "reduction_order_strict": True,
+                }
+
+        @triton.jit
+        def dummy_red(x_ptr, XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr):
+            pass
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_filename = f"{tmpdir}/dummy_red.py"
+            with patch.object(
+                triton_heuristics,
+                "incremental_autotune_plugin",
+                return_value=FakePlugin,
+            ):
+                dec = triton_heuristics.reduction(
+                    size_hints={"x": 1024, "r0_": 64},
+                    reduction_hint=ReductionHint.INNER,
+                    triton_meta={"device": fake_dev, "signature": {"x_ptr": "*fp32"}},
+                    filename=tmp_filename,
+                    inductor_meta={
+                        "per_kernel_reduction_order": True,
+                        "has_welford": False,
+                    },
+                )
+                tuner = dec(dummy_red)
+                self.assertEqual(
+                    seen, [("dummy_red", HeuristicType.REDUCTION, 1, False)]
+                )
+                self.assertTrue(tuner.inductor_meta.get("reduction_order_strict"))
+                self.assertIn(extra_cfg, tuner.configs)
+                opts = tuner._create_compile_options(
+                    extra_cfg, {"num_warps": 4, "num_stages": 1, "debug": False}
+                )
+                self.assertFalse(opts["enable_fp_fusion"])
+
+            # Mix-order (RSPLIT_SIZE) skips the hook.
+            seen.clear()
+            with patch.object(
+                triton_heuristics,
+                "incremental_autotune_plugin",
+                return_value=FakePlugin,
+            ):
+                dec = triton_heuristics.reduction(
+                    size_hints={"x": 1024, "r0_": 64},
+                    reduction_hint=ReductionHint.INNER,
+                    triton_meta={"device": fake_dev, "signature": {"x_ptr": "*fp32"}},
+                    filename=tmp_filename,
+                    inductor_meta={
+                        "per_kernel_reduction_order": True,
+                        "RSPLIT_SIZE": 4,
+                    },
+                )
+                tuner = dec(dummy_red)
+                self.assertEqual(seen, [])
+                self.assertNotIn("reduction_order_strict", tuner.inductor_meta)
+
+            # In-tree determinism filter still reduces hook output to 1 config.
+            seen.clear()
+            with patch.object(
+                triton_heuristics,
+                "incremental_autotune_plugin",
+                return_value=FakePlugin,
+            ):
+                dec = triton_heuristics.reduction(
+                    size_hints={"x": 1024, "r0_": 64},
+                    reduction_hint=ReductionHint.INNER,
+                    triton_meta={"device": fake_dev, "signature": {"x_ptr": "*fp32"}},
+                    filename=tmp_filename,
+                    inductor_meta={
+                        "per_kernel_reduction_order": True,
+                        "deterministic": True,
+                    },
+                )
+                tuner = dec(dummy_red)
+                self.assertEqual(len(seen), 1)
+                self.assertEqual(len(tuner.configs), 1)
+
+            # strict_reduction_rblock assertion still rejects a mismatched R0_BLOCK.
+            class BadRBlockPlugin(triton_heuristics.CachingAutotunerPlugin):
+                @classmethod
+                def prepare_reduction_autotune(
+                    cls, fn, *, configs, inductor_meta, **kw
+                ):
+                    bad = triton.Config(
+                        {"XBLOCK": 4, "R0_BLOCK": 32}, num_warps=4, num_stages=1
+                    )
+                    return [*configs, bad], inductor_meta
+
+            with patch.object(
+                triton_heuristics,
+                "incremental_autotune_plugin",
+                return_value=BadRBlockPlugin,
+            ):
+                dec = triton_heuristics.reduction(
+                    size_hints={"x": 1024, "r0_": 64},
+                    reduction_hint=ReductionHint.INNER,
+                    triton_meta={"device": fake_dev, "signature": {"x_ptr": "*fp32"}},
+                    filename=tmp_filename,
+                    inductor_meta={
+                        "per_kernel_reduction_order": True,
+                        "strict_reduction_rblock": 64,
+                    },
+                )
+                with self.assertRaisesRegex(
+                    AssertionError, "strict reduction requires its planned R0_BLOCK"
+                ):
+                    dec(dummy_red)
+
+    def test_per_kernel_reduction_order_codegen(self):
+        from torch._inductor.codegen import triton as tcg
+        from torch._inductor.runtime import triton_helpers
+        from torch._inductor.utils import IndentedBuffer
+
+        code = IndentedBuffer()
+        with config.patch({"triton.per_kernel_reduction_order": False}):
+            self.assertEqual(
+                tcg.ordered_reduction_call("triton_helpers.max2", ["tmp0"], 1),
+                "triton_helpers.max2(tmp0, 1)",
+            )
+            self.assertEqual(tcg.reduction_order_twin(), ("", ""))
+            tcg.reduction_order_module_default(code)
+            self.assertEqual(code.getvalue(), "")
+        order = "reduction_ordering=REDUCTION_ORDER"
+        cases = [
+            ("tl.sum", ["tmp0"], f"tl.sum(tmp0, 1, {order})"),
+            (
+                "triton_helpers.max_with_index",
+                ["v", "i"],
+                f"tl.reduce((v, i), 1, triton_helpers.maximum_with_index, {order})",
+            ),
+            (
+                "triton_helpers.welford",
+                ["m", "m2", "w"],
+                f"tl.reduce((m, m2, w), 1, triton_helpers.welford_combine, {order})",
+            ),
+            (
+                "triton_helpers.min_with_first_index",
+                ["v", "i"],
+                "triton_helpers.min_with_first_index_ordered(v, i, 1, REDUCTION_ORDER)",
+            ),
+            ("tl.xor_sum", ["tmp0"], "tl.xor_sum(tmp0, 1)"),
+        ]
+        with (
+            config.patch({"triton.per_kernel_reduction_order": True}),
+            patch.object(tcg, "has_triton_reduction_ordering", return_value=True),
+        ):
+            for fn, args, expected in cases:
+                self.assertEqual(tcg.ordered_reduction_call(fn, args, 1), expected)
+            tcg.reduction_order_module_default(code)
+            self.assertEqual(
+                code.getvalue().strip(), "REDUCTION_ORDER = tl.constexpr(None)"
+            )
+        for name in [
+            *tcg._ORDERED_COMBINE.values(),
+            *(f"{n}_ordered" for n in tcg._ORDERED_TWINS),
+            "triton_helpers.online_softmax_reduce_ordered",
+            "triton_helpers.online_softmax_reduce_scalar_combine_ordered",
+        ]:
+            self.assertTrue(hasattr(triton_helpers, name.split(".", 1)[1]), name)
+
+    def test_per_kernel_reduction_order_covers_float_reductions(self):
+        from torch._inductor.codegen import triton as tcg
+        from torch._inductor.codegen.triton import get_triton_reduction_function
+
+        for strict_signed_zero in (False, True):
+            with config.patch(strict_signed_zero=strict_signed_zero):
+                for rtype in ("sum", "prod", "max", "min", "fmax", "any"):
+                    fn = get_triton_reduction_function(rtype)
+                    self.assertTrue(fn == "tl.sum" or fn in tcg._ORDERED_COMBINE, fn)
+        self.assertEqual(get_triton_reduction_function("xor_sum"), "tl.xor_sum")
+        for helper in ("max_with_index", "min_with_index", "welford"):
+            self.assertIn(f"triton_helpers.{helper}", tcg._ORDERED_COMBINE)
+
+    def test_reduction_order_reaches_triton(self):
+        import runpy
+        import textwrap
+
+        from torch._inductor.codecache import PyCodeCache
+        from torch.utils._triton import has_triton_reduction_ordering
+
+        if not has_triton_reduction_ordering():
+            self.skipTest("Triton does not expose ReductionOrdering")
+        src = textwrap.dedent(
+            """
+            import triton
+            import triton.language as tl
+            from torch._inductor.runtime import triton_helpers
+            REDUCTION_ORDER = tl.constexpr(None)
+
+
+            @triton.jit
+            def triton_red_fused_9(in_ptr0, out_ptr0, R0_BLOCK: tl.constexpr):
+                i = tl.arange(0, R0_BLOCK)
+                x = tl.load(in_ptr0 + i)
+                s = tl.sum(x, 0, reduction_ordering=REDUCTION_ORDER)
+                m = tl.reduce(x, 0, triton_helpers.maximum, reduction_ordering=REDUCTION_ORDER)
+                w0, w1, w2 = tl.reduce(
+                    (x, x, x), 0, triton_helpers.welford_combine,
+                    reduction_ordering=REDUCTION_ORDER)
+                v, j = triton_helpers.max_with_first_index_ordered(x, i, 0, REDUCTION_ORDER)
+                a, b = triton_helpers.online_softmax_reduce_ordered(
+                    x, x, 0, False, False, REDUCTION_ORDER)
+                c, d = triton_helpers.online_softmax_reduce_scalar_combine_ordered(
+                    a, b, x, i < R0_BLOCK, 0, False, True, REDUCTION_ORDER)
+                tl.store(out_ptr0, s + m + w0 + v + j.to(tl.float32) + c + d)
+            """
+        )
+        mod = PyCodeCache.load(src)
+        default = mod.triton_red_fused_9
+        strict = runpy.run_path(mod.__file__)["triton_red_fused_9"]
+        strict.__globals__["REDUCTION_ORDER"] = tl.constexpr(
+            tl.ReductionOrdering.INNER_TREE
+        )
+        # Identical source and filename: only REDUCTION_ORDER differs in cache_key.
+        self.assertNotEqual(default.cache_key, strict.cache_key)
+        try:
+            from triton._C.libtriton import ir
+            from triton.backends.compiler import GPUTarget
+            from triton.compiler.compiler import ASTSource, make_backend
+
+            target = GPUTarget("cuda", 100, 32)
+            backend = make_backend(target)
+            options = backend.parse_options({})
+        except (ImportError, RuntimeError) as e:
+            self.skipTest(f"no Triton CUDA backend: {e}")
+
+        sig = {"in_ptr0": "*fp32", "out_ptr0": "*fp32", "R0_BLOCK": "constexpr"}
+        irs = []
+        for fn in (strict, default):
+            ctx = ir.context()
+            ir.load_dialects(ctx)
+            backend.load_dialects(ctx)
+            irs.append(
+                str(
+                    ASTSource(fn, sig, {"R0_BLOCK": 128}).make_ir(
+                        target,
+                        options,
+                        backend.get_codegen_implementation(options),
+                        backend.get_module_map(),
+                        ctx,
+                    )
+                )
+            )
+        # 7 tt.reduce ops with inner_tree in the MLIR: tl.sum, maximum, welford,
+        # max_with_first_index_ordered, online_softmax_reduce_ordered (max+sum),
+        # and online_softmax_reduce_scalar_combine_ordered (deduped helper IR).
+        self.assertEqual(irs[0].count('"inner_tree"'), 7, irs[0])
+        self.assertNotIn("inner_tree", irs[1])
+
+    def test_per_kernel_reduction_order_compile_matches_eager(self):
+        from torch.utils._triton import has_triton_reduction_ordering
+
+        if not torch.cuda.is_available() or not has_triton_reduction_ordering():
+            self.skipTest("requires CUDA and Triton ReductionOrdering")
+
+        def all_reductions(x, b):
+            s = x.sum(dim=-1)
+            p = (x * 0.1 + 1.0).prod(dim=-1)
+            mx = x.max(dim=-1).values
+            mn = x.min(dim=-1).values
+            amx = x.argmax(dim=-1)
+            amn = x.argmin(dim=-1)
+            an = b.any(dim=-1)
+            var, mean = torch.var_mean(x, dim=-1)
+            sm = torch.softmax(x, dim=-1)
+            return s, p, mx, mn, amx, amn, an, var, mean, sm
+
+        torch.manual_seed(0)
+        # Cover both persistent (R=64) and looped (R=4096) reduction shapes.
+        for r in (64, 4096):
+            x = torch.randn(32, r, device="cuda", dtype=torch.float32)
+            b = x > 2.5
+            expected = all_reductions(x, b)
+            torch._dynamo.reset()
+            with config.patch(
+                {
+                    "triton.per_kernel_reduction_order": True,
+                    "force_disable_caches": True,
+                }
+            ):
+                compiled = torch.compile(all_reductions)
+                actual = compiled(x, b)
+            self.assertEqual(actual, expected)
+
     def test_reduction_min_block_preserves_tile_product(self):
         cfg = _enforce_reduction_config_block_minimums(
             [triton.Config({"XBLOCK": 64, "R0_BLOCK": 1024})],

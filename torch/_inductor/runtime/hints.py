@@ -407,6 +407,13 @@ class InductorMeta(typing.TypedDict, total=False):
     # the combo kernel no-bench check, which fuses a sub-kernel only if its
     # heuristic returns at most 2 configs.
     skip_extra_autotune_configs: bool
+    # Config-derived: reductions read the module's REDUCTION_ORDER global.
+    per_kernel_reduction_order: bool
+    # Per-kernel codegen flag (emitted when per_kernel_reduction_order is on).
+    has_welford: bool
+    # Set at decorator time by CachingAutotunerPlugin.prepare_reduction_autotune
+    # when the kernel runs INNER_TREE reductions with enable_fp_fusion=False.
+    reduction_order_strict: bool
 
     # Injected at runtime (CachingAutotuner, reduction heuristics, combo kernels)
     warp_size: int | None

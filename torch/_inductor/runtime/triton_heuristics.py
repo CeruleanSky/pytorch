@@ -510,10 +510,15 @@ def check_autotune_cache(
             len(configs) > 1
             or inductor_meta.get("coordinate_descent_tuning")
             or dynamic_scale_rblock_eligible
+            or _strict_reduction_order(inductor_meta)
         )
         and os.environ.get("TRITON_INTERPRET", "0") != "1"
     ):
         configs_hash = hash_configs(configs)
+        if _strict_reduction_order(inductor_meta):
+            configs_hash = hashlib.sha256(
+                f"{configs_hash}:strict_reduction_order".encode()
+            ).hexdigest()
 
         from torch._inductor.compile_worker import watchdog
 
@@ -680,6 +685,34 @@ class CachingAutotunerPlugin:
         refuses.
         """
         return False
+
+    @classmethod
+    def prepare_reduction_autotune(
+        cls,
+        fn: Any,
+        *,
+        size_hints: dict[str, int] | None,
+        configs: list[Config],
+        inductor_meta: InductorMeta,
+        triton_meta: TritonMeta,
+        heuristic_type: HeuristicType,
+    ) -> tuple[list[Config], InductorMeta]:
+        """Optional decorator-time hook for reductions under
+        ``per_kernel_reduction_order`` (skipped for ``RSPLIT_SIZE`` mix-order
+        kernels and pinned ``KERNEL_CONFIGS`` kernels).
+
+        Contract:
+        - Must be deterministic (re-runs on parent reload and FX cache reload).
+        - Must not mutate the caller's ``configs`` list or ``inductor_meta`` dict
+          in place; return ``(new_configs, new_inductor_meta)``.
+        - Returned configs are re-filtered through TMA, determinism,
+          ``strict_reduction_rblock``, block-minimum, and dedup invariants.
+        - Setting ``reduction_order_strict=True`` in the returned meta disables
+          ``enable_fp_fusion`` and salts ``configs_hash``; the plugin must pair
+          this with setting the kernel module's ``REDUCTION_ORDER*`` global to
+          ``tl.constexpr(tl.ReductionOrdering.INNER_TREE)``.
+        """
+        return configs, inductor_meta
 
 
 def get_caching_autotuner_plugins(
@@ -1682,6 +1715,8 @@ class CachingAutotuner(KernelInterface):
 
         if self.device_props.type == "xpu" and XPU_KERNEL_FORMAT == "zebin":
             options["generate_native_code"] = True
+        if _strict_reduction_order(self.inductor_meta):
+            options["enable_fp_fusion"] = False
 
         return options
 
@@ -4181,6 +4216,23 @@ def cached_autotune(
         table = getattr(fn.fn, "__globals__", {}).get(KERNEL_CONFIGS_NAME)
         pinned = table.get(name) if isinstance(table, dict) and pinnable else None
         if pinned is None:
+            if (
+                inductor_meta.get("per_kernel_reduction_order")
+                and heuristic_type
+                in (HeuristicType.REDUCTION, HeuristicType.PERSISTENT_REDUCTION)
+                and not inductor_meta.get("RSPLIT_SIZE")
+                and (plugin := incremental_autotune_plugin()) is not None
+            ):
+                cfgs, meta = _apply_reduction_autotune_hook(
+                    plugin,
+                    fn,
+                    size_hints=size_hints,
+                    configs=configs,
+                    inductor_meta=inductor_meta,
+                    triton_meta=triton_meta,
+                    heuristic_type=heuristic_type,
+                )
+                return unpinned(configs=cfgs, inductor_meta=meta)(fn)
             return unpinned()(fn)
         config = config_from_dict(pinned)
         meta = {k: v for k, v in inductor_meta.items() if k not in _RETUNING_META}
@@ -5623,6 +5675,59 @@ def filter_reduction_configs_for_determinism(
             log.debug("%s", c)
             log.debug("")
     return configs
+
+
+def _strict_reduction_order(inductor_meta) -> bool:
+    """A reduction kernel a plugin made strict (``per_kernel_reduction_order``):
+    its reductions run in INNER_TREE order, and FMA contraction is off so that
+    the add order alone fixes the bits. Keyed on the tag alone, so a strict
+    kernel built under another heuristic type (e.g. FIXED, from a pinned config
+    table) still compiles without FMA contraction."""
+    return bool(inductor_meta.get("reduction_order_strict"))
+
+
+def _apply_reduction_autotune_hook(
+    plugin: type[CachingAutotunerPlugin],
+    fn: Any,
+    *,
+    size_hints: dict[str, int] | None,
+    configs: list[Config],
+    inductor_meta: InductorMeta,
+    triton_meta: TritonMeta,
+    heuristic_type: HeuristicType,
+) -> tuple[list[Config], InductorMeta]:
+    """Run ``plugin.prepare_reduction_autotune`` and re-enforce in-tree
+    reduction invariants (TMA, determinism, strict_reduction_rblock, block
+    minimums, dedup) on the returned configs."""
+    result = plugin.prepare_reduction_autotune(
+        fn,
+        size_hints=size_hints,
+        configs=configs,
+        inductor_meta=inductor_meta,
+        triton_meta=triton_meta,
+        heuristic_type=heuristic_type,
+    )
+    if not isinstance(result, tuple) or len(result) != 2:
+        raise TypeError(
+            "prepare_reduction_autotune must return a (configs, inductor_meta) 2-tuple"
+        )
+    cfgs, meta = result
+    if heuristic_type == HeuristicType.PERSISTENT_REDUCTION:
+        tma_meta = {**meta, "persistent_reduction": True}
+        cfgs = _maybe_filter_configs_for_tma_restrictions(tma_meta, cfgs)
+    else:
+        cfgs = _maybe_filter_configs_for_tma_restrictions(meta, cfgs)
+    cfgs = filter_reduction_configs_for_determinism(meta, cfgs)
+    if heuristic_type == HeuristicType.REDUCTION:
+        strict_rblock = meta.get("strict_reduction_rblock")
+        if strict_rblock is not None and any(
+            triton_config.kwargs.get("R0_BLOCK", strict_rblock) != strict_rblock
+            for triton_config in cfgs
+        ):
+            raise AssertionError("strict reduction requires its planned R0_BLOCK")
+    if size_hints is not None and not triton_meta.get("native_matmul"):
+        cfgs = _enforce_reduction_config_block_minimums(cfgs, size_hints, meta)
+    return unique_configs(cfgs), meta
 
 
 def reduction(
