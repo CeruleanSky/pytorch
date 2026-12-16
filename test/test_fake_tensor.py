@@ -2902,6 +2902,156 @@ def forward(self, x_1):
             check(dense, (2, 2))
             self.assertEqual(dense.layout, torch.strided)
 
+    def test_symbolic_cumsum_and_cumprod_preserve_dim_with_hint_one(self):
+        import torch.fx.experimental._config as sym_cfg
+        from torch._dispatch.python import enable_python_dispatcher
+        from torch._dynamo.source import ConstantSource
+        from torch.utils._sympy.value_ranges import ValueRanges
+
+        # Regression test: previously aten.cumsum/cumprod fell back to the
+        # quadratic _cumsumprod_common decomposition on symbolic shapes, which
+        # broadcast (s0, 1) <= (s0,) and collapsed s0 -> 1 under
+        # suppress_guards() when hint(s0) == 1 (exposed by CppFakeTensorMode
+        # and uncached Python FakeTensorMode).
+        for op_name, call_op in (
+            ("cumsum.default", lambda t: aten.cumsum.default(t, 0)),
+            ("cumprod.default", lambda t: aten.cumprod.default(t, 0)),
+            ("cumsum_.default", lambda t: aten.cumsum_.default(t.clone(), 0)),
+            ("cumprod_.default", lambda t: aten.cumprod_.default(t.clone(), 0)),
+            (
+                "cumsum.out[empty_like]",
+                lambda t: aten.cumsum.out(t, 0, out=torch.empty_like(t)),
+            ),
+            (
+                "cumprod.out[empty_like]",
+                lambda t: aten.cumprod.out(t, 0, out=torch.empty_like(t)),
+            ),
+            (
+                "cumsum.out[empty]",
+                lambda t: aten.cumsum.out(
+                    t, 0, out=torch.empty((0,), dtype=t.dtype, device=t.device)
+                ),
+            ),
+            (
+                "cumprod.out[empty]",
+                lambda t: aten.cumprod.out(
+                    t, 0, out=torch.empty((0,), dtype=t.dtype, device=t.device)
+                ),
+            ),
+        ):
+            for use_cpp in (False, True):
+                for suppress in (True, False):
+                    with (
+                        self.subTest(op=op_name, use_cpp=use_cpp, suppress=suppress),
+                        torch._dynamo.config.patch(use_cpp_fake_tensor=use_cpp),
+                    ):
+                        se = ShapeEnv(specialize_zero_one=False)
+                        fm = FakeTensorMode(shape_env=se)
+                        if not use_cpp:
+                            fm.cache_enabled = False
+                        sym = se.create_symbol(1, source=ConstantSource("s40"))
+                        se.var_to_range[sym] = ValueRanges(1, 1000)
+                        s40 = se.create_symintnode(sym, hint=1)
+                        with fm:
+                            with sym_cfg.patch(backed_size_oblivious=True):
+                                t_exp = torch.empty_strided(
+                                    (s40,), (1,), dtype=torch.int64, device="cpu"
+                                )
+                                y_exp = call_op(t_exp)
+                            guard_ctx = (
+                                se.suppress_guards()
+                                if suppress
+                                else contextlib.nullcontext()
+                            )
+                            with guard_ctx:
+                                t_ir = torch.empty_strided(
+                                    (s40,), (1,), dtype=torch.int64, device="cpu"
+                                ).zero_()
+                                with enable_python_dispatcher():
+                                    y_ir = call_op(t_ir)
+                        self.assertEqual(str(tuple(y_exp.shape)), f"({sym},)")
+                        self.assertEqual(str(tuple(y_ir.shape)), f"({sym},)")
+                        self.assertEqual(y_ir.dtype, torch.int64)
+                        self.assertEqual(se.guards, [])
+                        self.assertEqual(se.replacements, {})
+
+        # Even cached Python FakeTensorMode previously collapsed s0 -> 1 when
+        # Inductor changed input strides (causing a dispatch-cache miss).
+        with torch._dynamo.config.patch(use_cpp_fake_tensor=False):
+            se = ShapeEnv(specialize_zero_one=False)
+            fm = FakeTensorMode(shape_env=se)
+            sym = se.create_symbol(1, source=ConstantSource("s40"))
+            se.var_to_range[sym] = ValueRanges(1, 1000)
+            s40 = se.create_symintnode(sym, hint=1)
+            with fm:
+                with sym_cfg.patch(backed_size_oblivious=True):
+                    t_exp = torch.empty_strided(
+                        (s40, 4), (4, 1), dtype=torch.int64, device="cpu"
+                    )
+                    y_exp = aten.cumsum.default(t_exp, 0)
+                with se.suppress_guards(), enable_python_dispatcher():
+                    t_ir = torch.empty_strided(
+                        (s40, 4), (1, s40), dtype=torch.int64, device="cpu"
+                    )
+                    y_ir = aten.cumsum.default(t_ir, 0)
+            self.assertEqual(str(tuple(y_exp.shape)), f"({sym}, 4)")
+            self.assertEqual(str(tuple(y_ir.shape)), f"({sym}, 4)")
+            self.assertEqual(se.guards, [])
+
+        # Verify default dtype promotion, explicit dtype, 0-D, inplace, out=, and dim bounds.
+        for use_cpp in (False, True):
+            with (
+                self.subTest(meta_checks_use_cpp=use_cpp),
+                torch._dynamo.config.patch(use_cpp_fake_tensor=use_cpp),
+                FakeTensorMode(),
+            ):
+                for op in (aten.cumsum.default, aten.cumprod.default):
+                    self.assertEqual(
+                        op(torch.empty((4,), dtype=torch.bool), 0).dtype,
+                        torch.int64,
+                    )
+                    self.assertEqual(
+                        op(torch.empty((4,), dtype=torch.int32), 0).dtype,
+                        torch.int64,
+                    )
+                    self.assertEqual(
+                        op(torch.empty((4,), dtype=torch.float16), 0).dtype,
+                        torch.float16,
+                    )
+                    self.assertEqual(
+                        op(
+                            torch.empty((4,), dtype=torch.int32), 0, dtype=torch.int32
+                        ).dtype,
+                        torch.int32,
+                    )
+                    scalar_out = op(torch.empty((), dtype=torch.float32), 0)
+                    self.assertEqual(tuple(scalar_out.shape), ())
+                    with self.assertRaises(IndexError):
+                        op(torch.empty((4,), dtype=torch.float32), 2)
+                for inplace_op in (aten.cumsum_.default, aten.cumprod_.default):
+                    inplace_t = torch.empty((3, 5), dtype=torch.int32)
+                    self.assertIs(inplace_op(inplace_t, 1), inplace_t)
+                    self.assertEqual(inplace_t.dtype, torch.int32)
+                    with self.assertRaisesRegex(RuntimeError, "Bad in-place call"):
+                        inplace_op(inplace_t, 1, dtype=torch.float32)
+                for out_op in (aten.cumsum.out, aten.cumprod.out):
+                    out_buf = torch.empty((0,), dtype=torch.int32)
+                    res = out_op(
+                        torch.empty((3, 5), dtype=torch.int32), 1, out=out_buf
+                    )
+                    self.assertIs(res, out_buf)
+                    self.assertEqual(tuple(out_buf.shape), (3, 5))
+                    self.assertEqual(out_buf.dtype, torch.int32)
+                    with self.assertRaisesRegex(
+                        RuntimeError, "Expected out tensor to have dtype"
+                    ):
+                        out_op(
+                            torch.empty((3, 5), dtype=torch.int32),
+                            1,
+                            dtype=torch.int64,
+                            out=torch.empty((0,), dtype=torch.int32),
+                        )
+
 
 instantiate_parametrized_tests(TestFakeTensor)
 
