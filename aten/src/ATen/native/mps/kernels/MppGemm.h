@@ -19,6 +19,11 @@
 C10_METAL_CONSTEXPR int32_t kMppGemmReduceSlotFloats = 4096;
 // Bytes of a row of C mpp_gemm_reduce stores at once.
 C10_METAL_CONSTEXPR int32_t kMppGemmRowStoreBytes = 16;
+C10_METAL_CONSTEXPR int32_t kMppGemmReduceRows = 4; // per threadgroup
+// Tallest A the host copies to aligned row-major storage for staging.
+C10_METAL_CONSTEXPR int32_t kMppGemmThinACopyRows = 32;
+// Bytes of a row of C a tensor unit's thread holds, which a run store writes.
+C10_METAL_CONSTEXPR int32_t kMppGemmRunStoreBytes = 8;
 
 // Operand a simdgroup loads to registers before each step.
 enum class MppGemmStage : int32_t { None, A, B };
@@ -33,6 +38,45 @@ enum class MppGemmPace : int32_t {
 // Simdgroups a threadgroup holds at most: 16 (512 threads) fit every Apple
 // GPU's threadgroup; 32 exceed what Apple7 and Apple8 grant these kernels.
 C10_METAL_CONSTEXPR int32_t kMppGemmMaxSimdgroups = 16;
+C10_METAL_CONSTEXPR int32_t kMppGemmMaxStep = 256; // longest K step built
+C10_METAL_CONSTEXPR int32_t kMppGemmMaxOvershoot =
+    2 * kMppGemmMaxSimdgroups * kMppGemmMaxStep; // bounds reach past M, N and K
+
+// Tiling knobs of operations/GemmHeuristics.cpp.
+C10_METAL_CONSTEXPR int32_t kMppGemmUltraCores = 60; // the smallest Ultra GPU
+C10_METAL_CONSTEXPR int32_t kMppGemmUnit = 16; // tensor unit's M, N and K
+C10_METAL_CONSTEXPR int32_t kMppGemmBlock = 2 * kMppGemmUnit; // max block side
+C10_METAL_CONSTEXPR int32_t kMppGemmUberTile = 2; // tiles along its side
+C10_METAL_CONSTEXPR int32_t kMppGemmMaxSplits = 8; // threadgroups along K
+// K groups a tile doubles up to to hide memory latency.
+C10_METAL_CONSTEXPR int32_t kMppGemmLatencyGroups = 4;
+C10_METAL_CONSTEXPR int32_t kMppGemmMaxGroupsPerTile = 8; // doubling stops here
+C10_METAL_CONSTEXPR int32_t kMppGemmPaceEvery = 4; // steps between paces
+// Tallest C whose row-major B tiles pace with barriers.
+C10_METAL_CONSTEXPR int32_t kMppGemmBarrierPaceMaxM = 128;
+C10_METAL_CONSTEXPR int32_t kMppGemmMinStep = 32; // shortest K step built
+// Units of K from which a split takes long steps.
+C10_METAL_CONSTEXPR int32_t kMppGemmLongStepUnits = 4;
+// Most units of K a K group of a thin product steps by.
+C10_METAL_CONSTEXPR int32_t kMppGemmThinStepUnits = 4;
+// Long side per core from which whole tiles fill the GPU.
+C10_METAL_CONSTEXPR int32_t kMppGemmThinRowsPerCore = 128;
+// K or long side from which those tiles split K in two.
+C10_METAL_CONSTEXPR int32_t kMppGemmThinLongSide = 16384;
+// Simdgroups along the long side of a shorter thin product.
+C10_METAL_CONSTEXPR int32_t kMppGemmThinSimdgroups = 2;
+// Simdgroups per core from and up to which a thin grid caps its K groups.
+C10_METAL_CONSTEXPR int32_t kMppGemmThinBusySimdgroupsPerCore = 2;
+C10_METAL_CONSTEXPR int32_t kMppGemmThinCappedSimdgroupsPerCore = 64;
+// Tiles along a side an Ultra keeps when it widens tiles.
+C10_METAL_CONSTEXPR int32_t kMppGemmUltraMinTiles = 64;
+// Longest K of a threadgroup on an Ultra, and with a column-major A.
+C10_METAL_CONSTEXPR int64_t kMppGemmUltraMaxK = 12288;
+C10_METAL_CONSTEXPR int64_t kMppGemmUltraMaxKTransA = 6000;
+// Shortest K of a threadgroup when splits fill an Ultra.
+C10_METAL_CONSTEXPR int64_t kMppGemmUltraMinK = 512;
+C10_METAL_CONSTEXPR int64_t kMppGemmMinScratchFloats = 4; // 16-byte Metal unit
+C10_METAL_CONSTEXPR int64_t kMppGemmMaxGridPlanes = 65535; // max planes along z
 
 struct MppGemmParams {
   int32_t M, N, K;
@@ -67,6 +111,7 @@ enum class MppGemmConstant : uint32_t {
   pace_every, // steps between paces
   aligned, // M and N are multiples of the tile: no edge handling
   k_aligned, // aligned and every split's K is k_iters * KC * k_groups
+  store_runs, // each thread writes the contiguous runs of a row it holds
   count
 };
 
@@ -91,6 +136,8 @@ constant bool fc_aligned
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::aligned))]];
 constant bool fc_k_aligned
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::k_aligned))]];
+constant bool fc_store_runs
+    [[function_constant(static_cast<uint32_t>(MppGemmConstant::store_runs))]];
 constant auto fc_staged = static_cast<MppGemmStage>(fc_stage);
 constant auto fc_pacing = static_cast<MppGemmPace>(fc_pace);
 
@@ -328,6 +375,75 @@ inline void reduce_groups(
     }
     if (w + slots < parts) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+template <typename T, bool BIAS, int W, typename Acc>
+inline bool store_run(
+    thread Acc& acc,
+    ushort e,
+    device T* dst,
+    device const T* bias,
+    constant MppGemmParams& p) {
+  using Run = metal::packed_vec<T, W>;
+  const ushort end = ushort(e + W - 1);
+  if (end >= acc.get_capacity() || !acc.is_valid_element(e) ||
+      !acc.is_valid_element(end)) {
+    return false;
+  }
+  const auto at = acc.get_multidimensional_index(e);
+  const auto last = acc.get_multidimensional_index(end);
+  if (last[1] != at[1] || last[0] != at[0] + W - 1) {
+    return false;
+  }
+  Run v;
+  if constexpr (BIAS) {
+    const Run b = *reinterpret_cast<device const Run*>(
+        bias + int64_t(at[1]) * p.bias_rs + at[0]);
+    for (int j = 0; j < W; ++j) {
+      v[j] = T(p.alpha * acc[e + j] + p.beta * float(b[j]));
+    }
+  } else {
+    for (int j = 0; j < W; ++j) {
+      v[j] = T(p.alpha * acc[e + j]);
+    }
+  }
+  *reinterpret_cast<device Run*>(dst + int64_t(at[1]) * p.ldc + at[0]) = v;
+  return true;
+}
+
+template <typename T, bool BIAS, typename Acc, typename Blk>
+inline void store_runs(
+    thread Acc& acc,
+    thread const Blk& blk,
+    device T* C,
+    device const T* bias,
+    constant MppGemmParams& p) {
+  constexpr int run = kMppGemmRunStoreBytes / sizeof(T);
+  constexpr int pair = kMppGemmRunStoreBytes / sizeof(float);
+  device T* dst =
+      C + blk.batch * p.c_plane + int64_t(blk.m_off) * p.ldc + blk.n_off;
+  bias += blk.batch * p.bias_plane + int64_t(blk.m_off) * p.bias_rs + blk.n_off;
+  const ushort n = acc.get_capacity();
+  for (ushort i = 0; i < n; i += run) {
+    if (store_run<T, BIAS, run>(acc, i, dst, bias, p)) {
+      continue;
+    }
+    for (ushort e = i; e < min(n, ushort(i + run)); e += pair) {
+      if (run > pair && store_run<T, BIAS, pair>(acc, e, dst, bias, p)) {
+        continue;
+      }
+      for (ushort s = e; s < min(n, ushort(e + pair)); ++s) {
+        if (acc.is_valid_element(s)) {
+          const auto c = acc.get_multidimensional_index(s);
+          float v = p.alpha * acc[s];
+          if constexpr (BIAS) {
+            v += p.beta * float(bias[int64_t(c[1]) * p.bias_rs + c[0]]);
+          }
+          dst[int64_t(c[1]) * p.ldc + c[0]] = T(v);
+        }
+      }
     }
   }
 }
@@ -588,15 +704,24 @@ kernel void mpp_gemm_stepped(
   steps(0, static_iters, static_step);
   steps(static_iters, p.k_iters, edge_step);
 
+  if (groups > 1) {
+    reduce_groups<TM, TN>(
+        acc, scratch, group, groups, blocks, pos, blk.active, make_acc);
+  }
+  // Host-checked: no partials, bias absent or unit-strided; skips the T tensor.
+  if (fc_store_runs && blk.active && blk.inside()) {
+    if (group == 0 && p.beta != 0.0f) {
+      store_runs<T, true>(acc, blk, C, bias, p);
+    } else if (group == 0) {
+      store_runs<T, false>(acc, blk, C, bias, p);
+    }
+    return;
+  }
   auto res =
       op.template get_destination_cooperative_tensor<SliceA, SliceB, T>();
   const bool sums = group == 0 && blk.active && !p.partials;
   if (sums && p.beta != 0.0f) {
     load_bias<T, TM, TN>(res, blk, bias, p);
-  }
-  if (groups > 1) {
-    reduce_groups<TM, TN>(
-        acc, scratch, group, groups, blocks, pos, blk.active, make_acc);
   }
   if (group > 0 || !blk.active) {
     return;

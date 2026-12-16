@@ -1,5 +1,7 @@
 #pragma once
 
+#include <ATen/native/mps/MetalShaderLibrary.h>
+#include <ATen/native/mps/kernels/MppGemm.h>
 #include <c10/core/ScalarType.h>
 
 #include <cstdint>
@@ -82,5 +84,23 @@ class GemvPolicy {
  private:
   uint32_t cores_; // scales the occupancy targets with device size
 };
+
+struct MppGemmShape {
+  int64_t M, N, K, batch;
+  bool trans_a, trans_b, a_aligned, b_aligned; // rows are 16-byte aligned
+  bool partials; // addbmm's summed batches or an fp32 C of narrower operands
+  bool runs_bias_ok; // beta == 0 or bias has unit column stride (N > 1)
+  c10::ScalarType dtype;
+};
+
+struct MppGemmPlan {
+  int64_t tm, tn, kc; // the block of C a simdgroup computes and K per step
+  std::vector<MetalFunctionConstant> constants; // in MppGemmConstant order
+  MppGemmParams params; // the tiling fields; the caller fills the operands'
+  std::array<int64_t, 3> grid; // threadgroups
+  int64_t threads, tgmem_bytes; // per threadgroup
+};
+
+MppGemmPlan mpp_gemm_plan(const MppGemmShape& shape);
 
 } // namespace at::native::mps
