@@ -1,0 +1,345 @@
+# Smoke: patch cuSPARSELtOps.cpp + compile sparse/cuda objects under MSVC
+# Not a full wheel build
+
+name: smoke-cusparseltops-msvc
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: smoke-cusparseltops-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CUDA_NETWORK_URL: "https://developer.download.nvidia.com/compute/cuda/12.8.0/network_installers/cuda_12.8.0_windows_network.exe"
+  CUDA_ROOT: "C:\\cuda-12.8"
+  CUSPARSELT_ZIP_URL: "https://developer.download.nvidia.com/compute/cusparselt/redist/libcusparse_lt/windows-x86_64/libcusparse_lt-windows-x86_64-0.6.2.3-archive.zip"
+  PYTHON_ZIP_URL: "https://www.python.org/ftp/python/3.16.0/python-3.16.0a2-amd64.zip"
+  PYTHON_HOME: "C:\\Python316"
+  SRC_CACHE_KEY: "pytorch-src-submods-927218d1-v1"
+  TORCH_CUDA_ARCH_LIST: "6.1"
+  MAX_JOBS: "2"
+
+jobs:
+  smoke:
+    name: sparse-cuda-objects
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Enable long paths
+        run: |
+          New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force | Out-Null
+          git config --global core.longpaths true
+          git config --global core.symlinks true
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          fetch-depth: 1
+          filter: blob:none
+          show-progress: false
+
+      - name: Restore source submodule cache
+        id: cache-src
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            third_party
+            android/libs/fbjni
+          key: ${{ env.SRC_CACHE_KEY }}
+
+      - name: Init submodules (cache miss)
+        if: steps.cache-src.outputs.cache-hit != 'true'
+        run: |
+          git submodule sync --recursive
+          git submodule update --init --force --depth=1 --recursive
+
+      - name: Save source submodule cache
+        if: steps.cache-src.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            third_party
+            android/libs/fbjni
+          key: ${{ steps.cache-src.outputs.cache-primary-key }}
+
+      - name: Patch cuSPARSELtOps.cpp for MSVC preprocessor
+        run: |
+          $f = "aten/src/ATen/native/sparse/cuda/cuSPARSELtOps.cpp"
+          if (-not (Test-Path $f)) { throw "missing $f" }
+
+          $c = Get-Content -Raw -Path $f
+
+          # Matches:
+          #   TORCH_CHECK(
+          #       false,
+          #   #ifdef USE_ROCM
+          #       "rocm...");
+          #   #else
+          #       "cuda...");
+          #   #endif
+          $pattern = '(?s)TORCH_CHECK\(\s*false\s*,\s*#ifdef USE_ROCM\s*("[^"]*")\s*\)\s*;\s*#else\s*("[^"]*")\s*\)\s*;\s*#endif'
+
+          $nl = [Environment]::NewLine
+          $rep = '#ifdef USE_ROCM' + $nl +
+                 '          TORCH_CHECK(false, $1);' + $nl +
+                 '#else' + $nl +
+                 '          TORCH_CHECK(false, $2);' + $nl +
+                 '#endif'
+
+          $c2 = [regex]::Replace($c, $pattern, $rep)
+
+          if ($c2 -eq $c) {
+            Write-Host "ERROR: pattern not found — lines 360-380:"
+            $lines = Get-Content $f
+            for ($i = 359; $i -lt [Math]::Min(380, $lines.Count); $i++) {
+              Write-Host ("{0,4}|{1}" -f ($i + 1), $lines[$i])
+            }
+            throw "cuSPARSELtOps MSVC patch did not match"
+          }
+
+          Set-Content -Path $f -Value $c2 -NoNewline
+          Write-Host "Patched $f successfully"
+
+          Select-String -Path $f -Pattern "Unsupported out_dtype" -Context 3,3
+
+          Write-Host "--- TORCH_CHECK / USE_ROCM context ---"
+          Select-String -Path $f -Pattern "TORCH_CHECK|USE_ROCM|#ifdef|#else|#endif" | Select-Object -First 40
+
+      - name: List sparse/cuda sources
+        run: |
+          Get-ChildItem "aten/src/ATen/native/sparse/cuda" -File | Format-Table Name, Length
+
+      - name: Install Ninja
+        run: choco install ninja -y --no-progress
+
+      - name: Restore Python cache
+        id: cache-python
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\Python316
+          key: python-win-amd64-3.16.0a2-deps-v8
+
+      - name: Install Python if needed
+        if: steps.cache-python.outputs.cache-hit != 'true'
+        run: |
+          New-Item -ItemType Directory -Force -Path C:\Python316 | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP "python316.zip"
+          Invoke-WebRequest -Uri $env:PYTHON_ZIP_URL -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath C:\Python316 -Force
+          & C:\Python316\python.exe -m ensurepip --upgrade
+          & C:\Python316\python.exe -m pip install -U pip setuptools wheel ninja "scikit-build-core>=1.1.1" "numpy<2.3" pyyaml "typing-extensions>=4.15.0"
+
+      - name: Save Python cache
+        if: steps.cache-python.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\Python316
+          key: ${{ steps.cache-python.outputs.cache-primary-key }}
+
+      - name: PATH Python + CMake
+        run: |
+          C:\Python316\python.exe -m pip uninstall -y cmake 2>$null
+          "C:\Python316" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "C:\Python316\Scripts" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "C:\Program Files\CMake\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Restore CUDA cache
+        id: cache-cuda
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\cuda-12.8
+          key: cuda-win-12.8.0-C-cuda-12.8-v3
+
+      - name: Install CUDA subset if needed
+        if: steps.cache-cuda.outputs.cache-hit != 'true'
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP "cuda_network.exe"
+          curl.exe -L --retry 3 --retry-all-errors -o $installer $env:CUDA_NETWORK_URL
+          $packages = "nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8 cusparse_12.8 cusparse_dev_12.8 nvrtc_12.8 nvrtc_dev_12.8 thrust_12.8"
+          $p = Start-Process -FilePath $installer -ArgumentList "-s $packages" -Wait -PassThru -NoNewWindow
+          Write-Host "Installer exit: $($p.ExitCode)"
+          $src = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          $dst = "C:\cuda-12.8"
+          if (-not (Test-Path "$src\bin\nvcc.exe")) { throw "nvcc missing under $src" }
+          if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          cmd /c "robocopy `"$src`" `"$dst`" /E /NFL /NDL /NJH /NJS /nc /ns /np"
+          if ($LASTEXITCODE -ge 8) { throw "robocopy failed: $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
+
+      - name: Save CUDA cache
+        if: steps.cache-cuda.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\cuda-12.8
+          key: ${{ steps.cache-cuda.outputs.cache-primary-key }}
+
+      - name: Export CUDA env
+        run: |
+          "CUDA_PATH=C:\cuda-12.8" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_HOME=C:\cuda-12.8" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "C:\cuda-12.8\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Restore cuSPARSELt cache
+        id: cache-cusparselt
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\cusparselt
+          key: cusparselt-win-0.6.2.3-v1
+
+      - name: Install cuSPARSELt if needed
+        if: steps.cache-cusparselt.outputs.cache-hit != 'true'
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "cusparselt.zip"
+          curl.exe -L --retry 3 --retry-all-errors -o $zip $env:CUSPARSELT_ZIP_URL
+          if (Test-Path C:\cusparselt) { Remove-Item -Recurse -Force C:\cusparselt }
+          New-Item -ItemType Directory -Force -Path C:\cusparselt | Out-Null
+          tar -xf $zip -C C:\cusparselt
+          $top = Get-ChildItem C:\cusparselt -Directory | Select-Object -First 1
+          if ($top -and -not (Test-Path "C:\cusparselt\include")) {
+            Get-ChildItem $top.FullName | Move-Item -Destination C:\cusparselt -Force
+            Remove-Item $top.FullName -Recurse -Force
+          }
+          if (-not (Test-Path "C:\cusparselt\include\cusparseLt.h")) { throw "cusparseLt.h missing" }
+
+      - name: Save cuSPARSELt cache
+        if: steps.cache-cusparselt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\cusparselt
+          key: ${{ steps.cache-cusparselt.outputs.cache-primary-key }}
+
+      - name: Export cuSPARSELt env
+        run: |
+          "CUSPARSELT_ROOT=C:\cusparselt" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUSPARSELT_INCLUDE_PATH=C:\cusparselt\include" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $lib = $null
+          if (Test-Path "C:\cusparselt\lib\cusparseLt.lib") { $lib = "C:\cusparselt\lib\cusparseLt.lib" }
+          elseif (Test-Path "C:\cusparselt\lib\x64\cusparseLt.lib") { $lib = "C:\cusparselt\lib\x64\cusparseLt.lib" }
+          if (-not $lib) { throw "cusparseLt.lib not found" }
+          "CUSPARSELT_LIBRARY_PATH=$lib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "CUSPARSELT_LIBRARY_PATH=$lib"
+
+      - name: Configure and build sparse/cuda objects
+        env:
+          CUDA_HOME: "C:\\cuda-12.8"
+          CUDA_PATH: "C:\\cuda-12.8"
+          TORCH_CUDA_ARCH_LIST: "6.1"
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio C++ toolset not found" }
+          $vsDevCmd = Join-Path $vsPath "Common7\Tools\VsDevCmd.bat"
+          cmd /c "`"$vsDevCmd`" -arch=amd64 -host_arch=amd64 >nul && set" | ForEach-Object {
+            if ($_ -match "^(.*?)=(.*)$") {
+              [System.Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process")
+            }
+          }
+
+          $sdkVer = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match "^\d+\.\d+\.\d+\.\d+$" } |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
+          if (-not $sdkVer) { throw "Windows SDK not found" }
+          $sdkX64 = Join-Path $sdkVer.FullName "x64"
+          $rcNative = Join-Path $sdkX64 "rc.exe"
+          $mtNative = Join-Path $sdkX64 "mt.exe"
+          if (-not (Test-Path $rcNative)) { throw "rc.exe missing" }
+          if (-not (Test-Path $mtNative)) { throw "mt.exe missing" }
+          $env:Path = "$sdkX64;C:\Program Files\CMake\bin;C:\cuda-12.8\bin;$env:Path"
+
+          $py = "C:/Python316/python.exe"
+          $cmake = "C:/Program Files/CMake/bin/cmake.exe"
+          $cuda = "C:/cuda-12.8"
+          $cslt = "C:/cusparselt"
+          $rc = $rcNative -replace "\\", "/"
+          $mt = $mtNative -replace "\\", "/"
+
+          $csltLib = $null
+          if (Test-Path "C:\cusparselt\lib\cusparseLt.lib") { $csltLib = "C:/cusparselt/lib/cusparseLt.lib" }
+          elseif (Test-Path "C:\cusparselt\lib\x64\cusparseLt.lib") { $csltLib = "C:/cusparselt/lib/x64/cusparseLt.lib" }
+          if (-not $csltLib) { throw "cusparseLt.lib not found for cmake" }
+
+          Write-Host "VS=$vsPath"
+          & $cmake --version
+          cl 2>&1 | Select-Object -First 2
+          nvcc --version
+
+          if (Test-Path build) { Remove-Item -Recurse -Force build }
+
+          $cmakeArgs = @(
+            "-S", ".",
+            "-B", "build",
+            "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DPython_EXECUTABLE=$py",
+            "-DPython3_EXECUTABLE=$py",
+            "-DCMAKE_RC_COMPILER=$rc",
+            "-DCMAKE_MT=$mt",
+            "-DCUDAToolkit_ROOT=$cuda",
+            "-DCMAKE_CUDA_COMPILER=$cuda/bin/nvcc.exe",
+            "-DCMAKE_CUDA_FLAGS=-Wno-deprecated-gpu-targets",
+            "-DUSE_CUDA=ON",
+            "-DUSE_CUDNN=OFF",
+            "-DUSE_CUSPARSELT=ON",
+            "-DCUSPARSELT_INCLUDE_PATH=$cslt/include",
+            "-DCUSPARSELT_LIBRARY_PATH=$csltLib",
+            "-DUSE_CUDSS=OFF",
+            "-DUSE_CUFILE=OFF",
+            "-DUSE_DISTRIBUTED=OFF",
+            "-DUSE_NCCL=OFF",
+            "-DUSE_MKLDNN=OFF",
+            "-DUSE_NNPACK=OFF",
+            "-DUSE_QNNPACK=OFF",
+            "-DUSE_FBGEMM=OFF",
+            "-DUSE_KINETO=OFF",
+            "-DUSE_ITT=OFF",
+            "-DBUILD_TEST=OFF",
+            "-DBUILD_PYTHON=ON",
+            "-DBLAS=Eigen",
+            "-DTORCH_CUDA_ARCH_LIST=6.1",
+            "-DCMAKE_CUDA_ARCHITECTURES=61",
+            "-DCMAKE_VERBOSE_MAKEFILE=ON"
+          )
+
+          Write-Host "=== cmake configure ==="
+          & $cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed: $LASTEXITCODE" }
+
+          Write-Host "=== discover sparse/cuda object targets ==="
+          Set-Location build
+          $buildNinja = Get-Content -Path "build.ninja" -Raw
+
+          $toBuild = @()
+          $rx = [regex]::Matches($buildNinja, "(?m)^build\s+(\S*sparse\S*cuda\S*\.(?:cpp|cu)\.obj)\s*:")
+          foreach ($m in $rx) { $toBuild += $m.Groups[1].Value }
+
+          if ($toBuild.Count -eq 0) {
+            $rx2 = [regex]::Matches($buildNinja, "(?m)^build\s+(\S*cuSPARSELtOps\.cpp\.obj)\s*:")
+            foreach ($m in $rx2) { $toBuild += $m.Groups[1].Value }
+          }
+
+          $unique = $toBuild | Select-Object -Unique
+          Write-Host "Building $($unique.Count) object(s):"
+          $unique | ForEach-Object { Write-Host "  $_" }
+
+          if ($unique.Count -eq 0) {
+            Select-String -Path "build.ninja" -Pattern "sparse|cuSPARSELt" | Select-Object -First 50
+            throw "No sparse/cuda object targets found after configure"
+          }
+
+          Write-Host "=== ninja sparse/cuda objects ==="
+          & ninja -v @unique
+          if ($LASTEXITCODE -ne 0) { throw "sparse/cuda object build failed: $LASTEXITCODE" }
+
+          Write-Host "=== SUCCESS ==="
+          Get-ChildItem -Recurse -Filter "*.obj" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "sparse.+cuda" } |
+            Format-Table FullName, Length, LastWriteTime

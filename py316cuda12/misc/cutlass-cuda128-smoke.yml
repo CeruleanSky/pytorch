@@ -1,0 +1,181 @@
+# Smoke-test CUTLASS subbyte_reference.h vs CUDA 12.8 (sm_61)
+# Does NOT build PyTorch — only nvcc + cutlass headers (~10–20 min with CUDA cache miss)
+
+name: cutlass-cuda128-smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply_patch:
+        description: "Apply CUDA 12.8 3-arg __nv_atomic_load_n patch"
+        type: boolean
+        default: true
+
+concurrency:
+  group: cutlass-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CUDA_VERSION: "12.8.0"
+  CUDA_NETWORK_URL: "https://developer.download.nvidia.com/compute/cuda/12.8.0/network_installers/cuda_12.8.0_windows_network.exe"
+  CUDA_ROOT: "C:\\cuda-12.8"
+
+jobs:
+  smoke:
+    name: cutlass-nvcc-sm61
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout (no full submodule tree)
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          fetch-depth: 1
+          filter: blob:none
+          show-progress: false
+
+      - name: Init only third_party/cutlass
+        run: |
+          git submodule sync third_party/cutlass
+          git submodule update --init --force --depth=1 third_party/cutlass
+          if (-not (Test-Path "third_party/cutlass/include/cutlass/subbyte_reference.h")) {
+            throw "cutlass header missing"
+          }
+          Write-Host "CUTLASS at:"
+          git -C third_party/cutlass rev-parse HEAD
+          git -C third_party/cutlass describe --tags --always 2>$null
+
+      - name: Patch CUTLASS atomics (optional)
+        if: ${{ inputs.apply_patch }}
+        run: |
+          $f = "third_party/cutlass/include/cutlass/subbyte_reference.h"
+          $c = Get-Content -Raw -Path $f
+          $c2 = [regex]::Replace(
+            $c,
+            '__nv_atomic_load_n\(([^,]+),\s*__NV_ATOMIC_RELAXED\)',
+            '__nv_atomic_load_n($1, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_SYSTEM)'
+          )
+          if ($c2 -eq $c) {
+            Write-Host "No 2-arg matches (already fixed or different form)"
+          } else {
+            Set-Content -Path $f -Value $c2 -NoNewline
+            Write-Host "Patched $f"
+          }
+          Select-String -Path $f -Pattern '__nv_atomic_load_n' | Select-Object -First 12
+
+      - name: Show atomics lines (no patch path)
+        if: ${{ !inputs.apply_patch }}
+        run: |
+          Select-String -Path "third_party/cutlass/include/cutlass/subbyte_reference.h" `
+            -Pattern '__nv_atomic_load_n' | Select-Object -First 12
+
+      - name: Restore CUDA cache
+        id: cache-cuda
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\cuda-12.8
+          key: cuda-win-12.8.0-C-cuda-12.8-v3
+
+      - name: Install CUDA 12.8 subset → C:\cuda-12.8
+        if: steps.cache-cuda.outputs.cache-hit != 'true'
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP "cuda_network.exe"
+          curl.exe -L --retry 3 --retry-all-errors -o $installer $env:CUDA_NETWORK_URL
+          $packages = @(
+            "nvcc_12.8","cudart_12.8","nvrtc_12.8","nvrtc_dev_12.8","thrust_12.8"
+          ) -join " "
+          $p = Start-Process -FilePath $installer -ArgumentList "-s $packages" -Wait -PassThru -NoNewWindow
+          Write-Host "Installer exit: $($p.ExitCode)"
+          $src = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          $dst = "C:\cuda-12.8"
+          if (-not (Test-Path "$src\bin\nvcc.exe")) { throw "nvcc missing under $src" }
+          if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          cmd /c "robocopy `"$src`" `"$dst`" /E /NFL /NDL /NJH /NJS /nc /ns /np"
+          if ($LASTEXITCODE -ge 8) { throw "robocopy failed: $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
+          & "$dst\bin\nvcc.exe" --version
+
+      - name: Save CUDA cache
+        if: steps.cache-cuda.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\cuda-12.8
+          key: ${{ steps.cache-cuda.outputs.cache-primary-key }}
+
+      - name: MSVC + nvcc env
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          if (-not $vsPath) { throw "VS C++ toolset not found" }
+          $vsDevCmd = Join-Path $vsPath "Common7\Tools\VsDevCmd.bat"
+          cmd /c "`"$vsDevCmd`" -arch=amd64 -host_arch=amd64 >nul && set" | ForEach-Object {
+            if ($_ -match '^(.*?)=(.*)$') {
+              [System.Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
+            }
+          }
+          $env:Path = "C:\cuda-12.8\bin;$env:Path"
+          "C:\cuda-12.8\bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          # Persist VS env for next step via GITHUB_ENV is incomplete; re-load in compile step
+          Write-Host "VS=$vsPath"
+          nvcc --version
+          cl 2>&1 | Select-Object -First 2
+
+      - name: Write minimal CUTLASS probe .cu
+        run: |
+          @'
+          // Forces device instantiation of SubbyteReference paths that call __nv_atomic_load_n
+          #include <cutlass/numeric_types.h>
+          #include <cutlass/subbyte_reference.h>
+
+          __global__ void probe(cutlass::int4b_t* ptr) {
+            cutlass::SubbyteReference<cutlass::int4b_t> ref(ptr, 0);
+            auto v = ref.get();
+            ref.set(v);
+          }
+
+          int main() {
+            return 0;
+          }
+          '@ | Set-Content -Path cutlass_probe.cu -Encoding utf8
+
+      - name: nvcc compile probe (sm_61) — this is the test
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          $vsDevCmd = Join-Path $vsPath "Common7\Tools\VsDevCmd.bat"
+          cmd /c "`"$vsDevCmd`" -arch=amd64 -host_arch=amd64 >nul && set" | ForEach-Object {
+            if ($_ -match '^(.*?)=(.*)$') {
+              [System.Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
+            }
+          }
+          $env:Path = "C:\cuda-12.8\bin;$env:Path"
+
+          $nvcc = "C:\cuda-12.8\bin\nvcc.exe"
+          $args = @(
+            "-c", "cutlass_probe.cu",
+            "-o", "cutlass_probe.obj",
+            "-I", "third_party/cutlass/include",
+            "-I", "third_party/cutlass/tools/util/include",
+            "-std=c++17",
+            "-O2",
+            "-gencode", "arch=compute_61,code=sm_61",
+            "-Wno-deprecated-gpu-targets",
+            "-Xcompiler", "/MD",
+            "-Xcompiler", "/EHsc"
+          )
+          Write-Host "Running: $nvcc $($args -join ' ')"
+          & $nvcc @args
+          if ($LASTEXITCODE -ne 0) {
+            throw "CUTLASS probe FAILED (exit $LASTEXITCODE) — same class of error as attention.cu"
+          }
+          Write-Host "CUTLASS probe OK — subbyte_reference compiles under CUDA 12.8 / sm_61"
+          Get-Item cutlass_probe.obj | Format-List Name, Length

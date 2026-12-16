@@ -1,0 +1,90 @@
+# .github/workflows/skbuild-configure-smoke.yml
+name: skbuild-configure-smoke
+
+on:
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Minimal Python + scikit-build-core
+        run: |
+          # use your cached C:\Python316 if you want; or install a tiny env
+          C:\Python316\python.exe -m pip install -U pip scikit-build-core wheel ninja
+          C:\Python316\python.exe -m pip uninstall -y cmake 2>$null
+
+      - name: VS + SDK + PATH (same as full build)
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          $vsDevCmd = Join-Path $vsPath "Common7\Tools\VsDevCmd.bat"
+          cmd /c "`"$vsDevCmd`" -arch=amd64 -host_arch=amd64 >nul && set" | ForEach-Object {
+            if ($_ -match '^(.*?)=(.*)$') {
+              [System.Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
+            }
+          }
+          $sdkVer = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Directory |
+            Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
+          $sdkX64 = Join-Path $sdkVer.FullName "x64"
+          $env:Path = "$sdkX64;C:\Program Files\CMake\bin;$env:Path"
+
+          # 1) cmake works from this shell?
+          cmake --version
+          cl 2>&1 | Select-Object -First 2
+
+          # 2) cmake works when spawned like a build backend?
+          C:\Python316\python.exe -c @"
+          import subprocess, sys
+          r = subprocess.run(
+              ['cmake', '--version'],
+              capture_output=True, text=True
+          )
+          print('returncode', r.returncode)
+          print('stdout', r.stdout)
+          print('stderr', r.stderr)
+          sys.exit(r.returncode)
+          "@
+          if ($LASTEXITCODE -ne 0) { throw "cmake via python subprocess failed" }
+
+          # 3) tiny scikit-build project
+          $t = Join-Path $env:RUNNER_TEMP "skproj"
+          New-Item -ItemType Directory -Force -Path $t | Out-Null
+          Set-Content "$t\CMakeLists.txt" @"
+          cmake_minimum_required(VERSION 3.18)
+          project(sksmoke LANGUAGES CXX)
+          add_library(sksmoke STATIC empty.cpp)
+          "@
+          Set-Content "$t\empty.cpp" "int sksmoke() { return 0; }`n"
+          Set-Content "$t\pyproject.toml" @"
+          [build-system]
+          requires = ["scikit-build-core>=0.10"]
+          build-backend = "scikit_build_core.build"
+          [project]
+          name = "sksmoke"
+          version = "0.0.1"
+          [tool.scikit-build]
+          wheel.packages = []
+          "@
+          Set-Content "$t\sksmoke\__init__.py" ""
+          New-Item -ItemType Directory -Force -Path "$t\sksmoke" | Out-Null
+          Set-Content "$t\sksmoke\__init__.py" ""
+
+          Push-Location $t
+          $env:CMAKE_GENERATOR = "Ninja"
+          $env:SKBUILD_VERBOSE = "1"
+          C:\Python316\python.exe -m pip wheel . -w dist --no-build-isolation -v
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "tiny skbuild wheel failed: $LASTEXITCODE" }
+          Pop-Location
+          Write-Host "SMOKE OK"
