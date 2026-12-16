@@ -70,6 +70,10 @@ class TORCH_API DebugInfoWriter {
  public:
   virtual ~DebugInfoWriter() = default;
   virtual void write(const std::string& trace);
+  // Non-virtual helper used by detail::dump_fr_trace_file for the built-in
+  // writer so callers know whether the file write succeeded; custom subclasses
+  // still dispatch virtually through write().
+  bool writeChecked(const std::string& trace);
   static DebugInfoWriter& getWriter(int rank);
   // Registered writers are retained for process lifetime (background dumps may
   // run during static teardown) and must not rely on destructors for flushing.
@@ -365,6 +369,9 @@ static std::vector<std::string> TORCH_FR_COORD_CHECK_MILSEC = {
     "TORCH_FR_COORD_CHECK_MILSEC",
     "TORCH_NCCL_COORD_CHECK_MILSEC"};
 
+static std::vector<std::string> TORCH_FR_DUMP_ON_SIGTERM = {
+    "TORCH_FR_DUMP_ON_SIGTERM"};
+
 // Backend name of the default FlightRecorder<c10::Event> instance, i.e. the
 // process-wide singleton FlightRecorder<c10::Event>::get() returns. That is
 // the instance gloo's ops are recorded into, so leaving the backend unnamed
@@ -408,9 +415,10 @@ TORCH_API std::string dump_fr_trace_json(
     const std::string& backend = kDefaultFRBackend);
 
 // Dumps the fr traces to the file the registered DebugInfoWriter points at
-// (<TORCH_FR_DUMP_TEMP_FILE><rank> by default), in the same pickled format as
-// dump_fr_trace. This is the backend-agnostic counterpart of
-// ProcessGroupNCCL::dumpDebuggingInfo.
+// (<TORCH_FR_DUMP_TEMP_FILE><rank> by default, or prefixed with restart<n>. on
+// torchelastic restarts when TORCH_FR_DUMP_DYNAMIC_FILE_NAME is off), in the
+// same pickled format as dump_fr_trace. This is the backend-agnostic
+// counterpart of ProcessGroupNCCL::dumpDebuggingInfo.
 TORCH_API void dump_fr_trace_file(
     int rank,
     bool includeCollectives,
@@ -447,6 +455,9 @@ struct FrDumpOptions {
   // Evaluated under the writer lock right before writing; returning false
   // skips the write (e.g. a timed-out dump superseded by a rearm).
   std::function<bool()> shouldWrite;
+  bool skipIfHookDumped = false;
+  // Runs under the writer lock on successful write.
+  std::function<void()> onWritten;
 };
 
 bool dump_fr_trace_file(
@@ -463,5 +474,11 @@ bool try_dump_fr_trace_file(
     bool onlyActive,
     const std::string& backend,
     const FrDumpOptions& options);
+
+int64_t getRestartAttempt();
+void setRestartAttempt(const std::string& run_id, int64_t attempt);
+void setHookArmGeneration(uint64_t generation);
+void markHookDumpKept(uint64_t generation);
+bool flightRecorderHookDumped();
 } // namespace detail
 } // namespace c10d
