@@ -639,6 +639,11 @@ max_autotune_reduction: bool | None = get_tristate_env(
     "TORCHINDUCTOR_MAX_AUTOTUNE_REDUCTION"
 )
 
+# Widen the num_warps configs tried for Triton foreach combo kernels.
+# max_autotune=True enables this regardless; max_autotune_pointwise=True
+# alone does not.
+max_autotune_foreach = os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE_FOREACH") == "1"
+
 # enable slow autotuning passes to select gemm algorithms
 max_autotune_gemm = os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE_GEMM") == "1"
 

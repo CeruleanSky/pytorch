@@ -8612,6 +8612,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             "dynamic_disable_pipelining": config.triton.dynamic_disable_pipelining,
         }
 
+        if config.max_autotune_foreach:
+            inductor_meta["max_autotune_foreach"] = True
+
         if config.incremental_autotune:
             if config.incremental_autotune_reduction:
                 inductor_meta["incremental_autotune_reduction"] = True

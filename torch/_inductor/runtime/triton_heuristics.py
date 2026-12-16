@@ -6023,7 +6023,7 @@ def foreach(
 
     # Naive autotuning path for num_warps
     if not (
-        inductor_meta.get("max_autotune") or inductor_meta.get("max_autotune_pointwise")
+        inductor_meta.get("max_autotune") or inductor_meta.get("max_autotune_foreach")
     ):
         configs.append(triton.Config({}, num_stages=1, num_warps=8))
     else:

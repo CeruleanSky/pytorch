@@ -902,6 +902,45 @@ class TestTritonHeuristics(TestCase):
             expected_max_configs,
         )
 
+    def test_foreach_max_autotune_pointwise_does_not_widen(self):
+        from torch._inductor.codegen.triton import TritonKernel
+        from torch._inductor.runtime import triton_heuristics
+        from torch._inductor.runtime.triton_compat import triton
+
+        @triton.jit
+        def _dummy_foreach(in_ptr0, out_ptr0):
+            pass
+
+        triton_meta = {
+            "device": self._fake_cuda_device_properties(),
+            "signature": {"in_ptr0": "*fp32", "out_ptr0": "*fp32"},
+            "constants": {},
+            "configs": [],
+        }
+
+        def warps_for(meta):
+            tuner = triton_heuristics.foreach(
+                triton_meta={**triton_meta},
+                filename="/tmp/fake_foreach.py",
+                inductor_meta=meta,
+            )(_dummy_foreach)
+            return [c.num_warps for c in tuner.configs]
+
+        self.assertEqual(warps_for({}), [8])
+        self.assertEqual(warps_for({"max_autotune_pointwise": True}), [8])
+        self.assertEqual(warps_for({"max_autotune_foreach": True}), [1, 2, 4, 8])
+        self.assertEqual(warps_for({"max_autotune": True}), [1, 2, 4, 8])
+
+        with config.patch(max_autotune_pointwise=True, max_autotune_foreach=False):
+            meta = TritonKernel.inductor_meta_common()
+            self.assertNotIn("max_autotune_foreach", meta)
+            self.assertEqual(warps_for(meta), [8])
+
+        with config.patch(max_autotune_pointwise=False, max_autotune_foreach=True):
+            meta = TritonKernel.inductor_meta_common()
+            self.assertTrue(meta["max_autotune_foreach"])
+            self.assertEqual(warps_for(meta), [1, 2, 4, 8])
+
     def test_rocm_persistent_tiled_max_autotune_configs_remain_tiled(self):
         size_hints = {"x": 2048, "y": 16, "r0_": 512}
         triton_meta = {"device": self._fake_rocm_device_properties()}
