@@ -18,3 +18,4 @@ if ($c2 -eq $c) {
 } else {
   Set-Content -Path $f -Value $c2 -NoNewline
   Write-Host "Patched $f for CUDA atomics"
+}
