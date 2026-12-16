@@ -776,7 +776,8 @@ class ComboKernelTests(TestCase):
             combo_events = [
                 e
                 for e in trace_json["traceEvents"]
-                if "triton_poi_fused_1" in e.get("name", "")
+                # Named from its sub-kernels, e.g. triton_poi_fused_add_1.
+                if re.search(r"triton_poi_fused\w*?_1\b", e.get("name", ""))
             ]
             self.assertTrue(len(combo_events) > 0)
             # With proper block sizes (>=16), the grid should be much smaller
@@ -1311,7 +1312,8 @@ class ComboKernelTests(TestCase):
             triton_events = [
                 event
                 for event in trace_json["traceEvents"]
-                if "triton_poi_fused_0" in event["name"]
+                # Named from its sub-kernels, e.g. triton_poi_fused_add_0.
+                if re.search(r"triton_poi_fused\w*?_0\b", event["name"])
             ]
             if torch._inductor.config.combo_kernel_per_subkernel_blocks:
                 self.assertEqual([3795, 1, 1], triton_events[0]["args"]["grid"])
@@ -1514,7 +1516,8 @@ class ComboKernelTests(TestCase):
             triton_events = [
                 event
                 for event in trace_json["traceEvents"]
-                if "triton_poi_fused_0" in event["name"]
+                # Named from its sub-kernels, e.g. triton_poi_fused_add_0.
+                if re.search(r"triton_poi_fused\w*?_0\b", event["name"])
             ]
 
             if torch._inductor.config.combo_kernel_per_subkernel_blocks:

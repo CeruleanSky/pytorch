@@ -33,6 +33,7 @@ from torch._inductor.runtime.triton_heuristics import persistent_reduction
 from torch._inductor.scheduler import (
     BaseScheduling,
     ExternKernelSchedulerNode,
+    ForeachKernelSchedulerNode,
     FusedMixOrderReductions,
     MixOrderReduction,
     Scheduler,
@@ -2075,8 +2076,19 @@ class MixOrderReductionTest(TestBase):
         self.assertEqual(1, metrics.codegen_mix_order_reduction)
         finalized = counters["inductor"]["mix_order_sched_finalize"]
         self.assertEqual(finalized > 0, not aten_finalize)
+        # The finalizes of the two column sums share a combo kernel.
+        combos = counters["inductor"]["mix_order_sched_finalize_combo"]
         self.assertEqual(
-            (2 if joiner == "amax" else 1) + finalized, metrics.generated_kernel_count
+            combos,
+            int(
+                not aten_finalize
+                and joiner != "amax"
+                and inductor_config.triton.mix_order_reduction_finalize_combo_kernels
+            ),
+        )
+        self.assertEqual(
+            (2 if joiner == "amax" else 1) + finalized - combos,
+            metrics.generated_kernel_count,
         )
 
     @inductor_config.patch(
@@ -3391,13 +3403,14 @@ def _norm_fwd(kind):
     def fwd(x, w, b, scale, shift):
         if kind == "rms":
             return F.rms_norm(x, x.shape[-1:], w)
-        return F.layer_norm(x, x.shape[-1:], w, b) * (1 + scale) + shift
+        y = F.layer_norm(x, x.shape[-1:], w, b)
+        return y * (1 + scale) + shift if kind == "modulated_ln" else y
 
     return fwd
 
 
-# Column sums finalized per norm backward: dw; dw, db, dscale, dshift.
-_NORM_ACCUMULATORS = {"rms": 1, "modulated_ln": 4}
+# Column sums finalized per norm backward: dw; dw, db; dw, db, dscale, dshift.
+_NORM_ACCUMULATORS = {"rms": 1, "ln": 2, "modulated_ln": 4}
 
 
 @inductor_config.patch(
@@ -3406,6 +3419,7 @@ _NORM_ACCUMULATORS = {"rms": 1, "modulated_ln": 4}
         "triton.force_cooperative_reductions": False,
         "triton.mix_order_reduction": True,
         "triton.mix_order_reduction_finalize_pass": True,
+        "triton.mix_order_reduction_finalize_combo_kernels": True,
     }
 )
 @instantiate_parametrized_tests
@@ -3455,6 +3469,7 @@ class MixOrderReductionFinalizeTest(TestBase):
         )
         # The partial sums are graph buffers; there is no workspace to finalize.
         self.assertNotIn("workspace_", codes[-1])
+        return codes[-1]
 
     def _check_grads(self, f, args, dynamic=False):
         """Check the gradients of compiled ``f`` against float64 eager.
@@ -3510,6 +3525,118 @@ class MixOrderReductionFinalizeTest(TestBase):
             _NORM_ACCUMULATORS["modulated_ln"],
         )
 
+    @parametrize("split_reductions", [True, False])
+    @parametrize("loop_ordering_after_fusion", [False, True])
+    def test_finalize_kernel_metadata(
+        self, split_reductions, loop_ordering_after_fusion
+    ):
+        rows, cols = 16384, 512
+        with inductor_config.patch(
+            loop_ordering_after_fusion=loop_ordering_after_fusion
+        ):
+            code = self._check_norm_bwd("ln", rows, cols, split_reductions, False)
+        launches = [
+            line.split(".run(")[0].strip()
+            for line in code.split("def call(")[-1].splitlines()
+            if ".run(" in line
+        ]
+        # The mix-order kernel, then the dw and db finalizes as one combo kernel.
+        self.assertEqual(len(launches), 2, launches)
+        self.assertEqual(counters["inductor"]["mix_order_sched_finalize_combo"], 1)
+        finalize = launches[-1]
+        self.assertTrue(
+            finalize.startswith("triton_red_fused_native_layer_norm"), finalize
+        )
+        header = code[: code.index(f"def {finalize}(")].rsplit("# kernel path:", 1)[1]
+        self.assertIn("# Topologically Sorted Source Nodes: [", header)
+        nsplit = rows // self._heuristic_split_size(rows)
+        self.assertIn(f'Tensor "f32[{nsplit}, {cols}][{cols}, 1]', header)
+
+    @parametrize("split_reductions", [True, False])
+    @inductor_config.patch("reorder_for_peak_memory", False)
+    def test_finalize_schedule_order(self, split_reductions):
+        # Each finalize runs right after its mix-order kernel, so that the partial
+        # sums are freed before the matmul and the next norm layer. The other nodes
+        # keep the order from fusion, here changed after fuse_nodes. The redo of
+        # fusion in the pass also calls fuse_nodes, but on nodes without matmuls.
+        def f(x, w1, b1, m, w2, b2):
+            h = F.layer_norm(x, x.shape[-1:], w1, b1) @ m
+            return F.layer_norm(h, h.shape[-1:], w2, b2)
+
+        schedules = []
+        matmul_orders = []
+        fuse_nodes = Scheduler.fuse_nodes
+        finalize = Scheduler.finalize_mix_order_reductions
+
+        def swap_backward_matmuls(scheduler, nodes):
+            nodes = fuse_nodes(scheduler, nodes)
+            mms = [
+                i
+                for i, n in enumerate(nodes)
+                if isinstance(n, ExternKernelSchedulerNode)
+            ]
+            if len(mms) == 2 and mms[1] == mms[0] + 1:
+                nodes[mms[0]], nodes[mms[1]] = nodes[mms[1]], nodes[mms[0]]
+                matmul_orders.append([nodes[i].get_name() for i in mms])
+            return nodes
+
+        def record(scheduler):
+            finalize(scheduler)
+            schedules.append(
+                [
+                    "mix"
+                    if isinstance(node, FusedMixOrderReductions)
+                    else "finalize"
+                    if isinstance(node, ForeachKernelSchedulerNode)
+                    else "other"
+                    for node in scheduler.nodes
+                ]
+            )
+            schedules.append(
+                [
+                    node.get_name()
+                    for node in scheduler.nodes
+                    if isinstance(node, ExternKernelSchedulerNode)
+                ]
+            )
+
+        args = [
+            torch.randn(*shape, device=GPU_TYPE, requires_grad=True)
+            for shape in [(16384, 512), (512,), (512,), (512, 512), (512,), (512,)]
+        ]
+        with (
+            inductor_config.patch(
+                split_reductions=split_reductions, force_disable_caches=True
+            ),
+            patch.object(Scheduler, "fuse_nodes", swap_backward_matmuls),
+            patch.object(Scheduler, "finalize_mix_order_reductions", record),
+        ):
+            torch.compile(f)(*args).sum().backward()
+        kinds, matmuls = schedules[-2:]
+        mix = [i for i, kind in enumerate(kinds) if kind == "mix"]
+        finalizes = [i for i, kind in enumerate(kinds) if kind == "finalize"]
+        self.assertEqual(len(mix), 2, kinds)
+        self.assertEqual(finalizes, [i + 1 for i in mix], kinds)
+        self.assertEqual(len(matmul_orders), 1)
+        self.assertEqual(matmuls, matmul_orders[0])
+
+    @parametrize("combo_kernels,num_combos", [(True, 2), (False, 0)])
+    @inductor_config.patch("combo_kernel_max_num_nodes", 2)
+    def test_finalize_combo_kernel_max_num_nodes(self, combo_kernels, num_combos):
+        # Four column sums. At most two per combo kernel: the mix-order kernel and
+        # two finalize combo kernels. No combo kernels: four finalize kernels.
+        with inductor_config.patch(
+            "triton.mix_order_reduction_finalize_combo_kernels", combo_kernels
+        ):
+            code = self._check_norm_bwd("modulated_ln", 16384, 512, True, False)
+        launches = [
+            line for line in code.split("def call(")[-1].splitlines() if ".run(" in line
+        ]
+        self.assertEqual(len(launches), 1 + 4 - num_combos, launches)
+        self.assertEqual(
+            counters["inductor"]["mix_order_sched_finalize_combo"], num_combos
+        )
+
     @inductor_config.patch(split_reductions=False, force_disable_caches=True)
     def test_finalize_first_stage_keeps_control_deps(self):
         # Only the column reduction has a control dependency. The pass moves its
@@ -3559,6 +3686,152 @@ class MixOrderReductionFinalizeTest(TestBase):
         self.assertEqual(len(control_deps), 1)
         self.assertEqual(len(mix_deps), 1)
         self.assertIn(control_deps[0], mix_deps[0])
+
+    @parametrize("autotune", ["default", "benchmark", "synthetic"])
+    @inductor_config.patch(split_reductions=False, force_disable_caches=True)
+    def test_finalize_combo_kernel_indirect_consumer(self, autotune):
+        # The first finalize has a fused consumer that gathers by index. When combo
+        # kernels autotune on synthetic inputs, which can hold out-of-bounds
+        # indices, it stays out of the combo kernel, as in combinable_nodes. The
+        # other two finalizes still share one. benchmark_combo_kernel uses synthetic
+        # inputs only in the speedup check, which finalize combo kernels skip.
+        synthetic_autotune = autotune == "synthetic"
+
+        def f(x, table, idx):
+            return (
+                x.sum(dim=1),
+                x.sum(dim=0) + table[idx],
+                (x * x).sum(dim=0),
+                x.abs().sum(dim=0),
+            )
+
+        combos = []
+        finalize = Scheduler.finalize_mix_order_reductions
+
+        def record(scheduler):
+            finalize(scheduler)
+            combos.extend(
+                sorted(
+                    ForeachKernelSchedulerNode.has_indirect_indexing(sub)
+                    for sub in node.snodes
+                )
+                for node in scheduler.nodes
+                if isinstance(node, ForeachKernelSchedulerNode)
+            )
+
+        x = torch.randn(32768, 512, device=GPU_TYPE)
+        table = torch.randn(1000, device=GPU_TYPE)
+        idx = torch.randint(0, 1000, (512,), device=GPU_TYPE)
+        counters.clear()
+        with (
+            inductor_config.patch(
+                {
+                    "combo_kernel_per_subkernel_blocks": synthetic_autotune,
+                    "combo_kernel_compile_time_autotune": synthetic_autotune,
+                    "benchmark_combo_kernel": autotune == "benchmark",
+                }
+            ),
+            patch.object(Scheduler, "finalize_mix_order_reductions", record),
+        ):
+            act = torch.compile(f)(x, table, idx)
+        torch.testing.assert_close(act, f(x, table, idx), atol=1e-2, rtol=1e-3)
+        self.assertEqual(counters["inductor"]["mix_order_sched_finalize"], 3)
+        self.assertEqual(
+            combos, [[False, False]] if synthetic_autotune else [[False, False, True]]
+        )
+
+    @inductor_config.patch(
+        {"triton.mix_order_reduction_split_size": 16, "force_disable_caches": True}
+    )
+    def test_finalize_combo_kernel_groups_independent_finalizes(self):
+        # Fusion puts c * a.amax() with the finalize of c, which then depends on the
+        # finalize of a through the amax. The finalizes of b and c are independent,
+        # so they still share a combo kernel, and the finalize of a stays separate.
+        def f(x, g):
+            t = x * g
+            a = t.sum(0)
+            c = (t * 3).sum(0)
+            return t.sum(1), a, (t * 2).sum(0), c * a.amax()
+
+        combos = []
+        finalize = Scheduler.finalize_mix_order_reductions
+
+        def record(scheduler):
+            finalize(scheduler)
+            combos.extend(
+                sorted(len(container.get_nodes()) for container in node.snodes)
+                for node in scheduler.nodes
+                if isinstance(node, ForeachKernelSchedulerNode)
+            )
+
+        args = [torch.randn(16384, 512, device=GPU_TYPE) for _ in range(2)]
+        counters.clear()
+        with patch.object(Scheduler, "finalize_mix_order_reductions", record):
+            act = torch.compile(f)(*args)
+        torch.testing.assert_close(act, f(*args), atol=1e-2, rtol=1e-3)
+        self.assertEqual(counters["inductor"]["mix_order_sched_finalize"], 3)
+        # The finalize of b alone, and that of c fused with c * a.amax().
+        self.assertEqual(combos, [[1, 2]])
+
+    @inductor_config.patch(
+        {"triton.mix_order_reduction_split_size": 16, "force_disable_caches": True}
+    )
+    def test_finalize_combo_kernels_cross_dependencies(self):
+        # Fusion puts a * d.amax() with the finalize of a, and c * b.amax() with
+        # that of c. The grouping must hold for any order of the finalizes; this
+        # test gives it the order of the column sums in f. The finalizes of a and
+        # b then share a combo kernel, and those of c and d cannot share another:
+        # c needs that combo kernel through b, which needs d through a.
+        def f(x, g):
+            t = x * g
+            a = t.sum(0)
+            b = (t * 2).sum(0)
+            c = (t * 3).sum(0)
+            d = (t * 4).sum(0)
+            return t.sum(1), a * d.amax(), b, c * b.amax(), d
+
+        def column(container):
+            (reduction,) = (n for n in container.get_nodes() if n.is_reduction())
+            return min(o.name for o in reduction.node.get_origins() if "sum" in o.name)
+
+        combo_safe_nodes = ForeachKernelSchedulerNode.combo_safe_nodes.__func__
+
+        def in_source_order(cls, nodes, **kwargs):
+            return sorted(combo_safe_nodes(cls, nodes, **kwargs), key=column)
+
+        combos = []
+        finalize = Scheduler.finalize_mix_order_reductions
+
+        def record(scheduler):
+            finalize(scheduler)
+            nodes = [
+                n for n in scheduler.nodes if isinstance(n, ForeachKernelSchedulerNode)
+            ]
+            for i, node in enumerate(nodes):
+                for other in nodes[i + 1 :]:
+                    self.assertFalse(
+                        node.ancestors & other.get_operation_names()
+                        and other.ancestors & node.get_operation_names()
+                    )
+            combos.extend(
+                sorted(len(container.get_nodes()) for container in node.snodes)
+                for node in nodes
+            )
+
+        args = [torch.randn(16384, 512, device=GPU_TYPE) for _ in range(2)]
+        counters.clear()
+        with (
+            patch.object(
+                ForeachKernelSchedulerNode,
+                "combo_safe_nodes",
+                classmethod(in_source_order),
+            ),
+            patch.object(Scheduler, "finalize_mix_order_reductions", record),
+        ):
+            act = torch.compile(f)(*args)
+        torch.testing.assert_close(act, f(*args), atol=1e-2, rtol=1e-2)
+        self.assertEqual(counters["inductor"]["mix_order_sched_finalize"], 4)
+        self.assertEqual(combos, [[1, 2]])
 
     # In the tests below, fusion puts a split column sum's second stage in one
     # kernel with nodes that iterate its old reduction size, and the pass changes
@@ -3750,6 +4023,55 @@ class MixOrderReductionFinalizeTest(TestBase):
         self.assertGreater(
             counters["inductor"]["mix_order_sched_finalize_fusions_undone"], 0
         )
+
+    @inductor_config.patch(
+        {"triton.mix_order_reduction_split_size": 16, "force_disable_caches": True}
+    )
+    def test_finalize_combo_kernels_do_not_depend_on_each_other(self):
+        # The inputs have different row counts, so the second stages of x1 and x2
+        # have different sizes. Fusion puts a1 + a2 with the second stage of a2,
+        # and b2 + b1 with that of b1. A combo kernel of the x1 second stages and
+        # one of the x2 second stages would then each need the other, so the pass
+        # builds only the first.
+        def f(x1, g1, x2, g2):
+            t1 = x1 * g1
+            t2 = x2 * g2
+            r1 = t1.sum(1)
+            r2 = t2.sum(1)
+            a1 = t1.sum(0)
+            a2 = t2.sum(0)
+            b1 = (t1 * 2).sum(0)
+            b2 = (t2 * 3).sum(0)
+            return r1, r2, a1 + a2, b2 + b1
+
+        combos = []
+        finalize = Scheduler.finalize_mix_order_reductions
+
+        def record(scheduler):
+            finalize(scheduler)
+            combos.extend(
+                sorted(int(n.group[1][1]) for n in node.get_nodes() if n.is_reduction())
+                for node in scheduler.nodes
+                if isinstance(node, ForeachKernelSchedulerNode)
+            )
+
+        args = [
+            torch.randn(rows, 512, device=GPU_TYPE)
+            for rows in [16384, 16384, 32768, 32768]
+        ]
+        counters.clear()
+        with patch.object(Scheduler, "finalize_mix_order_reductions", record):
+            act, (code,) = utils.run_and_get_code(torch.compile(f), *args)
+        torch.testing.assert_close(act, f(*args), atol=1e-2, rtol=1e-3)
+        self.assertEqual(counters["inductor"]["mix_order_sched_finalize"], 4)
+        # One combo kernel, of the x1 second stages over 16384 / 16 partial sums.
+        self.assertEqual(combos, [[1024, 1024]])
+        launches = [
+            line for line in code.split("def call(")[-1].splitlines() if ".run(" in line
+        ]
+        # The two mix-order kernels, the combo kernel of the x1 second stages, and
+        # the two x2 second stages.
+        self.assertEqual(len(launches), 5, launches)
 
     @parametrize("split_reductions", [True, False])
     def test_finalize_mutation_order_keeps_aten_finalize(self, split_reductions):
