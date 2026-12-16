@@ -6418,6 +6418,14 @@ class ComputedBuffer(OperationBuffer):
             self.layout = old_layout
             self.get_default_sizes_body.clear_cache(self)
 
+    def replace_data(self, data: Loops, layout: Layout | None = None) -> None:
+        """Replace data, and layout if given, and clear the caches derived from them."""
+        self.data = data
+        if layout is not None:
+            self.layout = layout
+        self.get_default_sizes_body.clear_cache(self)
+        cast(Any, self.get_free_symbol_uses).clear_cache(self)
+
     @staticmethod
     @contextlib.contextmanager
     def force_realize() -> Iterator[None]:
