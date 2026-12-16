@@ -1,4 +1,5 @@
 #include <ATen/ATen.h>
+#include <ATen/DeviceIPC.h>
 #include <ATen/core/TensorBody.h>
 #include <ATen/cuda/CUDAConfig.h>
 #include <ATen/detail/CUDAHooksInterface.h>
@@ -36,7 +37,6 @@
 #endif
 #include <c10/util/irange.h>
 
-#include <torch/csrc/CudaIPCTypes.h>
 #include <torch/csrc/Generator.h>
 #include <torch/csrc/PyInterpreter.h>
 #include <torch/csrc/cuda/CUDAPluggableAllocator.h>
@@ -498,7 +498,7 @@ PyObject* THCPModule_cudaSynchronize(PyObject* _unused, PyObject* noargs) {
 
 PyObject* THCPModule_cudaIPCCollect(PyObject* _unused, PyObject* noargs) {
   HANDLE_TH_ERRORS
-  torch::CudaIPCCollect();
+  at::detail::IPCCollect();
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
