@@ -440,7 +440,12 @@ def require_tma_loadable_tile_captures(
     sizevars = V.graph.sizevars
 
     def loadable(arg: TensorBox, unit_dims: tuple[int, ...], alignment: int) -> bool:
-        stride = arg.maybe_get_stride()
+        if ir.is_storage_and_layout(arg) and isinstance(
+            arg.get_layout(), ir.FlexibleLayout
+        ):
+            # strides are not final yet; the require below freezes it in place
+            return False
+        stride = arg.maybe_get_stride_hint()
         if stride is None:
             return False
         for unit in unit_dims:
@@ -462,7 +467,11 @@ def require_tma_loadable_tile_captures(
                 # QuACK's batched vector ABI requires unit vector stride and
                 # a batch stride divisible by 4 elements after squeezing.
                 vector_dim = -1 if kind == "row" else -2
-                stride = arg.maybe_get_stride()
+                # flexible strides are not final; the require freezes them in place
+                flexible = ir.is_storage_and_layout(arg) and isinstance(
+                    arg.get_layout(), ir.FlexibleLayout
+                )
+                stride = None if flexible else arg.maybe_get_stride()
                 if (
                     stride is None
                     or not statically_known_equal(stride[vector_dim], 1)
