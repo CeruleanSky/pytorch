@@ -1,0 +1,47 @@
+{
+  "id": 30180,
+  "name": "Restrict_Workflows",
+  "target": "actions",
+  "source_type": "Repository",
+  "source": "CeruleanSky/pytorch",
+  "enforcement": "active",
+  "conditions": {},
+  "rules": [
+    {
+      "type": "restrict_action_events",
+      "parameters": {
+        "allowed_events": [
+          "branch_protection_rule",
+          "check_run",
+          "check_suite",
+          "create",
+          "delete",
+          "deployment",
+          "deployment_status",
+          "fork",
+          "gollum",
+          "image_version",
+          "issue_comment",
+          "issues",
+          "label",
+          "merge_group",
+          "milestone",
+          "page_build",
+          "project",
+          "project_card",
+          "project_column",
+          "public",
+          "registry_package",
+          "release",
+          "repository_dispatch",
+          "status",
+          "watch",
+          "workflow_call",
+          "workflow_dispatch",
+          "workflow_run"
+        ]
+      }
+    }
+  ],
+  "bypass_actors": []
+}
