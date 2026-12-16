@@ -33,6 +33,8 @@ from torch.utils._ordered_set import OrderedSet
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from torch._inductor.runtime.triton_compat import Config
 
 
@@ -1008,6 +1010,51 @@ class ReductionHeuristic(CodegenConfigHeuristics):
     def _max_warps_limit(self) -> int:
         """Max warps limit for RSPLIT_SIZE processing."""
         return 32
+
+    def get_mix_order_chunked_configs(
+        self,
+        *,
+        size_hints: dict[str, int],
+        inductor_meta: dict[str, Any],
+        extra_configs: Sequence[Config] = (),
+    ) -> list[Config]:
+        """Configs of a column-chunked mix-order kernel (see Note [Column-chunked
+        mix-order kernels] in codegen/simd.py). Unless R0_BLOCK is clamped to the
+        columns, the built-in configs give each warp 256 columns, so the XBLOCK rows
+        of a tile stay in one thread and the column sums of a tile need no reduction
+        across warps. ``extra_configs``, from InductorChoices.extra_kernel_configs,
+        keep their num_warps and R0_BLOCK, clamped to the columns, and get the same
+        split size."""
+        from torch._inductor.runtime.triton_heuristics import (
+            triton_config_reduction,
+            unique_configs,
+        )
+
+        rsplit_size = inductor_meta["RSPLIT_SIZE"]
+        max_r0_block = next_power_of_2(size_hints["r0_"])
+        configs = [
+            triton_config_reduction(
+                size_hints, x_block, min(r0_block, max_r0_block), num_warps=num_warps
+            )
+            for x_block, r0_block, num_warps in (
+                (2, 1024, 4),
+                (4, 1024, 4),
+                (2, 2048, 8),
+            )
+        ]
+        for c in [*configs, *extra_configs]:
+            # A tile of XBLOCK rows must not cross into the next split.
+            x_block = last_power_of_2(
+                min(c.kwargs.get("XBLOCK", 1), TRITON_MAX_MIX_ORDER_XBLOCK)  # type: ignore[union-attr]
+            )
+            while rsplit_size % x_block:
+                x_block //= 2
+            c.kwargs["XBLOCK"] = x_block  # type: ignore[union-attr]
+            r0_block = c.kwargs.get("R0_BLOCK", max_r0_block)  # type: ignore[union-attr]
+            c.kwargs["R0_BLOCK"] = min(r0_block, max_r0_block)  # type: ignore[union-attr]
+            c.kwargs["RSPLIT_SIZE"] = rsplit_size  # type: ignore[union-attr]
+            c.kwargs["NUM_STAGES"] = 1  # type: ignore[union-attr]
+        return unique_configs([*configs, *extra_configs])
 
     def get_split_scan_configs(
         self,

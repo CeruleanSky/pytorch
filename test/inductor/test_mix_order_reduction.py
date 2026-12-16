@@ -19,6 +19,7 @@ from torch._inductor import metrics, utils
 from torch._inductor.choices import InductorChoices
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen.common import BackendFeature
+from torch._inductor.codegen.simd import SIMDScheduling
 from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.codegen.triton import (
     _RUN_LOAD_MAX_WIDTH,
@@ -27,9 +28,19 @@ from torch._inductor.codegen.triton import (
 )
 from torch._inductor.dependencies import WeakDep
 from torch._inductor.exc import InductorError
+from torch._inductor.heuristics.registry import get_codegen_heuristic
 from torch._inductor.runtime.coordinate_descent_tuner import CoordescTuner
-from torch._inductor.runtime.hints import DeviceProperties, TRITON_MAX_MIX_ORDER_XBLOCK
-from torch._inductor.runtime.triton_heuristics import persistent_reduction
+from torch._inductor.runtime.hints import (
+    DeviceProperties,
+    HeuristicType,
+    TRITON_MAX_MIX_ORDER_XBLOCK,
+)
+from torch._inductor.runtime.triton_heuristics import (
+    _could_dynamic_scale_rblock,
+    persistent_reduction,
+    reduction,
+    triton_config_reduction,
+)
 from torch._inductor.scheduler import (
     BaseScheduling,
     ExternKernelSchedulerNode,
@@ -67,6 +78,10 @@ from torch.utils._triton import (
 # CPU backend, so CUDA needs the stricter check.
 HAS_GPU_TMA = has_triton_tma_device() and (
     GPU_TYPE != "cuda" or has_triton_cuda_tma_device()
+)
+requires_mix_order_chunking = unittest.skipUnless(
+    HAS_GPU and GPU_TYPE == "cuda" and torch.version.hip is None,
+    "Column-chunked mix-order kernels are for NVIDIA GPUs only",
 )
 
 
@@ -121,6 +136,50 @@ class _SplitOuterReductionChoices(InductorChoices):
         self, device, reduction_numel_hint, numel_hint, inner_reduction
     ):
         return self.split if not inner_reduction and numel_hint == self.numel else 1
+
+
+def _check_compiled_grads(test, f, args, *, dynamic=False):
+    """Check the gradients of compiled ``f`` against float64 eager, and return the
+    source of the kernels that compute them.
+
+    The gradients are w.r.t. the args that require grad, for one random gradient per
+    output of ``f``. ``dynamic`` marks dim 0 of the 2-D args. The tolerance is 2e-2
+    for 16-bit gradients and 1e-4 for the others.
+    """
+    douts = [torch.randn_like(out) for out in f(*args)]
+    args64 = [a.detach().double().requires_grad_(a.requires_grad) for a in args]
+    ref = torch.autograd.grad(
+        f(*args64),
+        [a for a in args64 if a.requires_grad],
+        [d.double() for d in douts],
+    )
+    if dynamic:
+        for a in args:
+            if a.dim() == 2:
+                torch._dynamo.mark_dynamic(a, 0)
+    compiled = torch.compile(f, dynamic=None if dynamic else False)
+    counters.clear()
+    act, kernels = utils.run_and_get_kernels(
+        lambda: torch.autograd.grad(
+            compiled(*args), [a for a in args if a.requires_grad], douts
+        )
+    )
+    for a, r in zip(act, ref):
+        err = (a.double() - r).abs().max() / r.abs().max()
+        test.assertLess(err.item(), 2e-2 if a.element_size() == 2 else 1e-4)
+    return kernels
+
+
+def _chunked(enabled=True):
+    """Make every mix-order kernel without row groups column-chunked if ``enabled``,
+    else none."""
+    return patch.object(
+        SIMDScheduling,
+        "_mix_order_chunked",
+        staticmethod(
+            lambda rnumel_hint, num_sums, row_groups: enabled and row_groups == 1
+        ),
+    )
 
 
 def _small_ints(shape, dtype=torch.float):
@@ -3391,6 +3450,47 @@ class MixOrderReductionHeuristicTest(TestBase):
         ):
             self.assertFalse(mix_node(64).can_fuse_with(mix_node(32)))
 
+    def test_chunked_configs(self):
+        # Steps of XBLOCK rows that divide RSPLIT_SIZE, over at most as many columns
+        # as the size hint.
+        device = DeviceProperties(type="cpu", index=0, multi_processor_count=1, cc=0)
+        cases = (
+            # r0_ size hint, RSPLIT_SIZE, (XBLOCK, R0_BLOCK, num_warps) of each config
+            (16384, 16, [(2, 1024, 4), (4, 1024, 4), (2, 2048, 8)]),
+            (16384, 2, [(2, 1024, 4), (2, 2048, 8)]),
+            (1024, 16, [(2, 1024, 4), (4, 1024, 4), (2, 1024, 8)]),
+        )
+        for rnumel, rsplit_size, expected in cases:
+            with self.subTest(rnumel=rnumel, rsplit_size=rsplit_size):
+                configs = reduction(
+                    {"x": 16384, "r0_": rnumel},
+                    triton_meta={"device": device, "signature": {}},
+                    inductor_meta={"RSPLIT_SIZE": rsplit_size},
+                    return_configs=True,
+                )
+                self.assertEqual(
+                    [
+                        (c.kwargs["XBLOCK"], c.kwargs["R0_BLOCK"], c.num_warps)
+                        for c in configs
+                    ],
+                    expected,
+                )
+                for c in configs:
+                    self.assertEqual(c.kwargs["RSPLIT_SIZE"], rsplit_size)
+                    self.assertEqual(c.kwargs["NUM_STAGES"], 1)
+
+    def test_chunked_extra_config_xblock(self):
+        # As in persistent mix-order kernels, tiles have at most
+        # TRITON_MAX_MIX_ORDER_XBLOCK rows, also for extra configs.
+        size_hints = {"x": 16384, "r0_": 16384}
+        extra = triton_config_reduction(size_hints, 64, 128, num_warps=2)
+        get_codegen_heuristic("reduction", "cpu").get_mix_order_chunked_configs(
+            size_hints=size_hints,
+            inductor_meta={"RSPLIT_SIZE": 128},
+            extra_configs=[extra],
+        )
+        self.assertEqual(extra.kwargs["XBLOCK"], TRITON_MAX_MIX_ORDER_XBLOCK)
+
 
 @inductor_config.patch(
     "triton.mix_order_reduction", not inductor_config.triton.mix_order_reduction
@@ -3472,31 +3572,7 @@ class MixOrderReductionFinalizeTest(TestBase):
         return codes[-1]
 
     def _check_grads(self, f, args, dynamic=False):
-        """Check the gradients of compiled ``f`` against float64 eager.
-
-        The gradients are w.r.t. the args that require grad, for one random
-        gradient per output of ``f``. ``dynamic`` marks dim 0 of the 2-D args.
-        The tolerance is 2e-2 for 16-bit gradients and 1e-4 for the others.
-        """
-        douts = [torch.randn_like(out) for out in f(*args)]
-        args64 = [a.detach().double().requires_grad_(a.requires_grad) for a in args]
-        ref = torch.autograd.grad(
-            f(*args64),
-            [a for a in args64 if a.requires_grad],
-            [d.double() for d in douts],
-        )
-        if dynamic:
-            for a in args:
-                if a.dim() == 2:
-                    torch._dynamo.mark_dynamic(a, 0)
-        compiled = torch.compile(f, dynamic=None if dynamic else False)
-        counters.clear()
-        act = torch.autograd.grad(
-            compiled(*args), [a for a in args if a.requires_grad], douts
-        )
-        for a, r in zip(act, ref):
-            err = (a.double() - r).abs().max() / r.abs().max()
-            self.assertLess(err.item(), 2e-2 if a.element_size() == 2 else 1e-4)
+        _check_compiled_grads(self, f, args, dynamic=dynamic)
 
     @parametrize("kind", ["rms", "modulated_ln"])
     @parametrize("split_reductions", [True, False])
@@ -4208,6 +4284,225 @@ class MixOrderReductionFinalizeTest(TestBase):
     @classmethod
     def _heuristic_split_size(cls, rows):
         return MixOrderReduction.split_size_for_rows(rows, cls._num_sm(), 1)
+
+
+@inductor_config.patch(
+    {
+        "triton.cooperative_reductions": False,
+        "triton.force_cooperative_reductions": False,
+        "triton.mix_order_reduction": True,
+        "triton.mix_order_reduction_chunked": True,
+    }
+)
+@instantiate_parametrized_tests
+class MixOrderReductionChunkedTest(TestBase):
+    """Column-chunked mix-order kernels, see Note [Column-chunked mix-order kernels]."""
+
+    def _check_grads(self, f, args, *, dynamic=False):
+        """Check the gradients of compiled ``f`` (see _check_compiled_grads), and
+        return the source of its one mix-order kernel."""
+        kernels = _check_compiled_grads(self, f, args, dynamic=dynamic)
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        (kernel,) = (kernel for kernel in kernels if "'RSPLIT_SIZE'" in kernel)
+        return kernel
+
+    def _norm_args(self, kind, rows, cols, dtype=torch.bfloat16):
+        nparams = {"rms": 1, "ln": 2, "modulated_ln": 4}[kind]
+        x = torch.randn(rows, cols, device=GPU_TYPE, dtype=dtype, requires_grad=True)
+        params = [
+            torch.randn(cols, device=GPU_TYPE, dtype=dtype, requires_grad=True)
+            for _ in range(nparams)
+        ]
+        fwd = _norm_fwd(kind)
+
+        def f(x, *params):
+            return (fwd(x, *params, *[None] * (4 - nparams)),)
+
+        return f, [x, *params]
+
+    def assert_chunked(self, kernel, chunked=True):
+        self.assertEqual("for r0_offset in" in kernel, chunked, kernel)
+        self.assertEqual("tl.debug_barrier()" in kernel, chunked, kernel)
+
+    @requires_mix_order_chunking
+    @parametrize("kind", ["rms", "ln", "modulated_ln"])
+    @parametrize("aten_finalize", [False, True])
+    def test_norm_bwd(self, kind, aten_finalize):
+        # 1536 columns is not a multiple of R0_BLOCK, so the column loops mask.
+        f, args = self._norm_args(kind, 8192, 1536)
+        with _chunked(), _aten_finalize(aten_finalize):
+            kernel = self._check_grads(f, args)
+        self.assert_chunked(kernel)
+        # Only the ATen finalize takes the partial sums from a workspace.
+        self.assertEqual("ws_ptr" in kernel, aten_finalize)
+        # Each column sum stores its partial sums of the split for each chunk.
+        self.assertEqual(
+            kernel.count("* r0_numel + r0_index, accum"), _NORM_ACCUMULATORS[kind]
+        )
+
+    @requires_mix_order_chunking
+    @parametrize("dynamic", [False, True])
+    def test_norm_bwd_partial_split(self, dynamic):
+        # The last split has one row, so every loop nest masks rows.
+        f, args = self._norm_args("modulated_ln", 8193, 1024, torch.float)
+        with _chunked():
+            kernel = self._check_grads(f, args, dynamic=dynamic)
+        self.assert_chunked(kernel)
+        self.assertIn("xmask = xindex < xnumel", kernel)
+
+    @requires_mix_order_chunking
+    @parametrize("epilogue", [False, True])
+    def test_row_reduction_beside_column_sums(self, epilogue):
+        # The row sum needs no other row reduction, so it would share the loop of the
+        # column sums. It gets a loop nest of its own.
+        def f(x, y):
+            t = x * y
+            row = t.sum(1)
+            return row + 1 if epilogue else row, t.sum(0), (t * 3).sum(0)
+
+        args = [_small_ints((8192, 1536)) for _ in range(2)]
+        with _chunked():
+            act, (kernel,) = run_and_get_mix_order_kernels(
+                torch.compile(f), *args, aten_finalize=False
+            )
+        self.assertEqual(act, f(*args))
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        self.assert_chunked(kernel)
+        loop_nests = kernel.count("tl.debug_barrier()") + 1
+        self.assertEqual(loop_nests, 3 if epilogue else 2)
+
+    @requires_mix_order_chunking
+    def test_default_decision(self):
+        self.assertTrue(SIMDScheduling._mix_order_chunked(12288, 4, 1))
+        self.assertTrue(SIMDScheduling._mix_order_chunked(6144, 4, 1))
+        self.assertFalse(SIMDScheduling._mix_order_chunked(4096, 4, 1))
+        self.assertFalse(SIMDScheduling._mix_order_chunked(12288, 4, 16))
+        for cols, chunked in ((6144, True), (1024, False)):
+            with self.subTest(cols=cols):
+                metrics.reset()
+                f, args = self._norm_args("modulated_ln", 8192, cols)
+                self.assert_chunked(self._check_grads(f, args), chunked)
+
+    def test_chunking_nvidia_only(self):
+        enabled = SIMDScheduling._mix_order_chunking_enabled
+        with patch.object(torch.version, "hip", None):
+            self.assertTrue(enabled(torch.device("cuda")))
+            self.assertFalse(enabled(torch.device("xpu")))
+            with inductor_config.patch("triton.mix_order_reduction_chunked", False):
+                self.assertFalse(enabled(torch.device("cuda")))
+        with patch.object(torch.version, "hip", "7.0"):
+            self.assertFalse(enabled(torch.device("cuda")))
+
+    @requires_mix_order_chunking
+    @inductor_config.patch("triton.mix_order_reduction_chunked", False)
+    def test_switch_keeps_persistent_kernel(self):
+        f, args = self._norm_args("modulated_ln", 8192, 1536)
+        with _chunked():
+            self.assert_chunked(self._check_grads(f, args), False)
+
+    @requires_mix_order_chunking
+    def test_fixed_config_keeps_persistent_kernel(self):
+        # No backward: the autograd thread would not see the choices handler.
+        def f(x, w, dy):
+            t = dy * x
+            return dy * w - x * (t * w).sum(-1, keepdim=True), t.sum(0)
+
+        x = torch.randn(8192, 1024, device=GPU_TYPE)
+        args = (x, torch.randn(1024, device=GPU_TYPE), torch.randn_like(x))
+        with (
+            _chunked(),
+            V.set_choices_handler(
+                _FixedMixOrderChoices({"XBLOCK": 1, "NUM_STAGES": 1})
+            ),
+        ):
+            act, (kernel,) = run_and_get_mix_order_kernels(
+                torch.compile(f), *args, aten_finalize=False
+            )
+        self.assertTrue(same(f(*args), act, tol=1e-3))
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        self.assert_chunked(kernel, False)
+
+    @requires_mix_order_chunking
+    @inductor_config.patch(force_disable_caches=True)
+    def test_fixed_non_persistent_config_raises(self):
+        # A fixed config that is not persistent either gets the error for a
+        # non-persistent kernel, not endless retries of the persistent kernel.
+        class NonPersistentChoices(_FixedMixOrderChoices):
+            def triton_kernel_kwargs(self, kernel_cls, features, groups, kernel_kwargs):
+                kwargs = super().triton_kernel_kwargs(
+                    kernel_cls, features, groups, kernel_kwargs
+                )
+                if kwargs.get("mix_order_reduction"):
+                    kwargs["override_persistent_reduction"] = False
+                return kwargs
+
+        def f(x, w, dy):
+            t = dy * x
+            return dy * w - x * (t * w).sum(-1, keepdim=True), t.sum(0)
+
+        x = torch.randn(8192, 1024, device=GPU_TYPE)
+        args = (x, torch.randn(1024, device=GPU_TYPE), torch.randn_like(x))
+        with (
+            _chunked(),
+            V.set_choices_handler(NonPersistentChoices({"XBLOCK": 1, "NUM_STAGES": 1})),
+            self.assertRaisesRegex(
+                InductorError, "expected kernel.persistent_reduction"
+            ),
+        ):
+            torch.compile(f)(*args)
+
+    @requires_mix_order_chunking
+    @inductor_config.patch(coordinate_descent_tuning=True)
+    def test_coordinate_descent_tuning(self):
+        # The ATen finalize also autotunes the split size, over chunked candidates.
+        f, args = self._norm_args("ln", 8192, 1536)
+        chunked = []
+        create = SIMDScheduling._create_kernel_for_mix_order_reduction
+
+        def record(self, *args, **kwargs):
+            kernel = create(self, *args, **kwargs)
+            chunked.append(kernel.mix_order_chunked)
+            return kernel
+
+        with (
+            _chunked(),
+            _aten_finalize(),
+            patch.object(
+                CoordescTuner,
+                "autotune_single_field",
+                wraps=CoordescTuner.autotune_single_field,
+            ) as autotune,
+            patch.object(
+                SIMDScheduling, "_create_kernel_for_mix_order_reduction", record
+            ),
+        ):
+            kernel = self._check_grads(f, args)
+        self.assert_chunked(kernel)
+        self.assertEqual(autotune.call_count, 1)
+        # The kernel, then at least one benchmarked split size.
+        self.assertGreater(len(chunked), 1)
+        self.assertTrue(all(chunked), chunked)
+
+    @requires_mix_order_chunking
+    @parametrize("aten_finalize", [False, True])
+    @inductor_config.patch("triton.mix_order_reduction_split_size", 2048)
+    def test_split_size_above_r0_block(self, aten_finalize):
+        # Dynamic rblock scaling halves the largest R* kwarg. Here that is
+        # RSPLIT_SIZE, which would double the programs that store partial sums.
+        can_scale = functools.partial(
+            _could_dynamic_scale_rblock,
+            size_hints={"x": 8192, "r0_": 2048},
+            heuristic_type=HeuristicType.REDUCTION,
+            device_prop=DeviceProperties.create(torch.device(GPU_TYPE)),
+        )
+        if not can_scale(inductor_meta={}):
+            self.skipTest("no dynamic rblock scaling on this GPU")
+        self.assertFalse(can_scale(inductor_meta={"RSPLIT_SIZE": 2048}))
+        f, args = self._norm_args("modulated_ln", 8192, 1536, torch.float)
+        with _chunked(), _aten_finalize(aten_finalize):
+            kernel = self._check_grads(f, args)
+        self.assert_chunked(kernel)
+        self.assertIn("'RSPLIT_SIZE': 2048", kernel)
 
 
 if __name__ == "__main__":

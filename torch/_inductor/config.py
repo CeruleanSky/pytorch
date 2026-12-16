@@ -2973,6 +2973,14 @@ class triton:
         os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_ROW_GROUPS", "0") == "1"
     )
 
+    # Make a mix-order kernel a looped reduction over column chunks when its column
+    # sums would not fit in registers. A rollback switch: if False, every mix-order
+    # kernel is persistent. It was tuned on B200 and runs only on NVIDIA GPUs. See
+    # Note [Column-chunked mix-order kernels] in codegen/simd.py.
+    mix_order_reduction_chunked = (
+        os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_CHUNKED", "1") == "1"
+    )
+
     # Maximum external read buffers (loads) in a mix-order reduction
     # kernel. Set to 0 to disable the check.
     mix_order_reduction_max_reads = 10
