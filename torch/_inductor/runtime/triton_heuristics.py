@@ -996,7 +996,19 @@ class CachingAutotuner(KernelInterface):
                 self._fall_back_to_tuning(e)
                 self._precompile_worker()
             return
-        with self.lock:
+        first_launch = self.inductor_meta.get("compile_on_first_launch", False)
+        with (
+            self.lock,
+            dynamo_timed(
+                "CachingAutotuner.compile_on_first_launch",
+                log_pt2_compile_event=True,
+                metadata={"kernel_name": self.inductor_meta.get("kernel_name")},
+                compile_id=self.compile_id,
+                is_backward=self.is_backward,
+            )
+            if first_launch and not self.compile_results
+            else contextlib.nullcontext(),
+        ):
             # Helper function for reloading a kernel generated in a worker
             # in the parent class. Normally we don't need to reload the kernel
             # in the parent process, but in certain cases (coordesc tuning, dynamic_scale_rblock),
@@ -1053,6 +1065,32 @@ class CachingAutotuner(KernelInterface):
             raise AssertionError("launchers already populated before precompile")
         if not self.configs:
             raise NoTritonConfigsError("No triton configs are available")
+        if self.inductor_meta.get("compile_on_first_launch", False):
+            # The int64 version of a dual kernel compiles here, in this process, on
+            # its first launch, not in a compile worker: point Triton at the ptxas and
+            # libdevice the workers use. These set process-wide environment variables,
+            # always to the same values, so kernels compiling at once on other threads
+            # see the same ones. Only once compiling is allowed: a forbidden launch
+            # changes nothing.
+            from torch.compiler._no_compile import check_compilation_allowed
+
+            from .compile_tasks import (
+                _set_triton_libdevice_path,
+                _set_triton_ptxas_path,
+            )
+
+            check_compilation_allowed(
+                "Triton kernel compilation",
+                f"{self.inductor_meta.get('kernel_name')} is the int64 version of a "
+                "dual_index_dtype_kernels kernel, which a graph compiled outside an "
+                "artifact compiles on its first launch, once a size passes int32.",
+            )
+            _set_triton_ptxas_path()
+            _set_triton_libdevice_path(
+                self.inductor_meta.get("first_launch_config", {}).get(
+                    "use_pytorch_libdevice"
+                )
+            )
 
         compile_results = []
         exc_msg = ""
@@ -3471,7 +3509,11 @@ class StaticTritonCompileResult(CompileResult[_T]):
         None sends the caller to TritonCompileResult instead; the bypass reason is
         logged, and strict_static_triton_launcher turns it into an error.
         """
-        if not torch._inductor.config.use_static_triton_launcher:
+        use_static_triton_launcher = inductor_meta.get("first_launch_config", {}).get(
+            "use_static_triton_launcher",
+            torch._inductor.config.use_static_triton_launcher,
+        )
+        if not use_static_triton_launcher:
             return None
 
         def check_can_launch() -> _KernelType:
