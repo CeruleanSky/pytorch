@@ -36,7 +36,7 @@ env:
 
   CUDNN_ROOT: "C:\\cudnn"
   CUDNN_LIBRARY: "C:\\cudnn\\lib\\x64\\cudnn.lib"
-  CUDNN_ZIP_URL: "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.11.1.4_cuda12-archive.zip"
+  CUDNN_ZIP_URL: "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.10.2.21_cuda12-archive.zip"
   CUSPARSELT_ROOT: "C:\\cusparselt"
   CUSPARSELT_LIBRARY_PATH: "C:\\cusparselt\\lib\\cusparseLt.lib"
   CUSPARSELT_ZIP_URL: "https://developer.download.nvidia.com/compute/cusparselt/redist/libcusparse_lt/windows-x86_64/libcusparse_lt-windows-x86_64-0.6.2.3-archive.zip"
@@ -281,9 +281,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: C:\cudnn
-          key: cudnn-windows-9.11.1.4-cuda12-v1
+          key: cudnn-windows-x86_64-9.10.2.21_cuda12
 
-      - name: Install cuDNN 9.11.1
+      - name: Install cuDNN 9.10.2.21_cuda12
         if: steps.cache-cudnn.outputs.cache-hit != 'true'
         run: |
           $zip = Join-Path $env:RUNNER_TEMP "cudnn.zip"
