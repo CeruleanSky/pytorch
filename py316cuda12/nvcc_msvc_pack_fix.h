@@ -21,5 +21,5 @@
 #define NVCC_MSVC_PACK_FIX_ACTIVE 1
 #define NVCC_MSVC_PACK_STR2(x) #x
 #define NVCC_MSVC_PACK_STR(x) NVCC_MSVC_PACK_STR2(x)
-#pragma message("nvcc_msvc_pack_fix.h active: _CRT_PACKING=" NVCC_MSVC_PACK_STR(_CRT_PACKING))
+// #pragma message("nvcc_msvc_pack_fix.h active: _CRT_PACKING=" NVCC_MSVC_PACK_STR(_CRT_PACKING))
 #endif
