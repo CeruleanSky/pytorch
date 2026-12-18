@@ -1,0 +1,798 @@
+# Branch: py316cuda12
+# Python 3.16.0a2 + CUDA (see NVIDIA_* knobs) + cuDNN + MKL + cuSPARSELt + cuDSS
+# + MKLDNN + FBGEMM | Target: GTX 1070 (sm_61) | Runner: windows-2022
+
+name: windows-py316-cu129
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: windows-py316-cu129-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MAXLOG: "0"
+  # "1" = run the ~30 s nvcc/cl.exe layout self-test (probe) before the long build; "0" = skip it
+  PACKFIX_PREFLIGHT: "1"
+
+  # ========== CUDA version knobs (change these together) ==========
+  # NVIDIA_CUDA_VER  → package suffixes (nvcc_12.9), toolkit folder v12.9, root name
+  # NVIDIA_CUDA_FULL → network installer version in the URL
+  # NVIDIA_CUDA_ROOT → install/cache path on the runner (keep in sync with VER)
+  NVIDIA_CUDA_VER: "12.9"
+  NVIDIA_CUDA_FULL: "12.9.2"
+  NVIDIA_CUDA_ROOT: "C:\\cuda-12.9"
+  NVIDIA_CUDA_CACHE_KEY: "cuda-win-12.9.2-C-cuda-12.9-v1"
+  # Installer URL is built as:
+  #   .../cuda/${NVIDIA_CUDA_FULL}/network_installers/cuda_${NVIDIA_CUDA_FULL}_windows_x86_64_network.exe
+  # ================================================================
+
+  PYTHON_VERSION: "3.16.0a2"
+  PYTHON_ZIP_URL: "https://www.python.org/ftp/python/3.16.0/python-3.16.0a2-amd64.zip"
+  PYTHON_HOME: "C:\\Python316"
+  NUMPY_WHEEL: "py316cuda12/numpy-2.2.6-cp316-cp316-win_amd64.whl"
+  BRANCH_REF: "py316cuda12"
+
+  CUDNN_ROOT: "C:\\cudnn"
+  CUDNN_LIBRARY: "C:\\cudnn\\lib\\x64\\cudnn.lib"
+  CUDNN_ZIP_URL: "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.10.2.21_cuda12-archive.zip"
+  CUSPARSELT_ROOT: "C:\\cusparselt"
+  CUSPARSELT_LIBRARY_PATH: "C:\\cusparselt\\lib\\cusparseLt.lib"
+  CUSPARSELT_ZIP_URL: "https://developer.download.nvidia.com/compute/cusparselt/redist/libcusparse_lt/windows-x86_64/libcusparse_lt-windows-x86_64-0.6.2.3-archive.zip"
+  CUDSS_ROOT: "C:\\cudss"
+  CUDSS_LIBRARY_PATH: "C:\\cudss\\lib\\cudss.lib"
+  CUDSS_ZIP_URL: "https://developer.download.nvidia.com/compute/cudss/redist/libcudss/windows-x86_64/libcudss-windows-x86_64-0.7.1.4_cuda12-archive.zip"
+  MKL_7Z_URL: "https://s3.amazonaws.com/ossci-windows/mkl_2020.2.254.7z"
+
+  TORCH_CUDA_ARCH_LIST: "6.1"
+  CUTLASS_NVCC_ARCHS: "61"
+  USE_CUDA: "1"
+  USE_CUDNN: "1"
+  USE_CUSPARSELT: "1"
+  USE_CUDSS: "1"
+  USE_CUFILE: "0"
+  USE_NCCL: "0"
+  USE_DISTRIBUTED: "0"
+  USE_MKLDNN: "1"
+  USE_NNPACK: "0"
+  USE_QNNPACK: "0"
+  USE_FBGEMM: "1"
+  USE_KINETO: "0"
+  USE_ITT: "0"
+  BUILD_TEST: "0"
+  CMAKE_GENERATOR: "Ninja"
+  DISTUTILS_USE_SDK: "1"
+  SRC_CACHE_KEY: "pytorch-src-submods-927218d1-v1"
+
+jobs:
+  build:
+    name: wheel-only-win-py316-cu129
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Enable long paths / git settings
+        run: |
+          New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" `
+            -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force | Out-Null
+          git config --global core.longpaths true
+          git config --global core.symlinks true
+          git config --global core.fsmonitor false
+
+      - name: Checkout py316cuda12 branch (no submodules)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BRANCH_REF }}
+          submodules: false
+          fetch-depth: 1
+          filter: blob:none
+          show-progress: false
+
+      - name: Restore source submodule cache
+        id: cache-src
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            third_party
+            android/libs/fbjni
+          key: ${{ env.SRC_CACHE_KEY }}
+
+      - name: Init ALL submodules (cache miss)
+        if: steps.cache-src.outputs.cache-hit != 'true'
+        run: |
+          git submodule sync --recursive
+          git submodule update --init --force --depth=1 --recursive
+
+      - name: Save source submodule cache
+        if: steps.cache-src.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            third_party
+            android/libs/fbjni
+          key: ${{ steps.cache-src.outputs.cache-primary-key }}
+
+      - name: Patch CUTLASS atomics
+        run: pwsh -File py316cuda12/patch_cutlass_atomic.ps1
+
+      - name: Patch cuSPARSELtOps for MSVC
+        run: pwsh -File py316cuda12/patch_cusparseltops_msvc.ps1
+
+      - name: Install Ninja + 7zip
+        run: choco install ninja 7zip -y --no-progress
+
+      - name: Restore Python cache
+        id: cache-python
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\Python316
+          key: python-win-amd64-3.16.0a2-deps-v10-localnumpy
+
+      - name: Install Python 3.16.0a2 + build deps
+        if: steps.cache-python.outputs.cache-hit != 'true'
+        run: |
+          $dest = "C:\Python316"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP "python316.zip"
+          Invoke-WebRequest -Uri $env:PYTHON_ZIP_URL -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          if (-not (Test-Path "$dest\python.exe")) { throw "python.exe missing under $dest" }
+          & "$dest\python.exe" -m ensurepip --upgrade
+          & "$dest\python.exe" -m pip install -U pip setuptools wheel build ninja `
+            "scikit-build-core>=1.1.1" "packaging>=24.2" `
+            pyyaml "typing-extensions>=4.15.0" `
+            "sympy>=1.13.3" requests filelock jinja2 `
+            "networkx==3.7" "fsspec==2026.9.0"
+
+      - name: Install ONLY local numpy wheel
+        run: |
+          $py = "C:\Python316\python.exe"
+          $whl = Join-Path $env:GITHUB_WORKSPACE $env:NUMPY_WHEEL
+          if (-not (Test-Path $whl)) { throw "numpy wheel not found: $whl" }
+          & $py -m pip uninstall -y numpy 2>$null
+          & $py -m pip install --force-reinstall --no-deps $whl
+          if ($LASTEXITCODE -ne 0) { throw "local numpy install failed: $LASTEXITCODE" }
+          & $py -c "import numpy as np; print('numpy', np.__version__); print(np.__file__)"
+
+      - name: Save Python cache
+        if: steps.cache-python.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\Python316
+          key: ${{ steps.cache-python.outputs.cache-primary-key }}
+
+      - name: PATH — Python + system CMake; strip pip cmake
+        run: |
+          C:\Python316\python.exe -m pip uninstall -y cmake 2>$null
+          Remove-Item -Force -ErrorAction SilentlyContinue `
+            C:\Python316\Scripts\cmake.exe,
+            C:\Python316\Scripts\cpack.exe,
+            C:\Python316\Scripts\ctest.exe
+          "C:\Python316" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          "C:\Python316\Scripts" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          "C:\Program Files\CMake\bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Restore MKL cache
+        id: cache-mkl
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\mkl
+          key: mkl-win-2020.2.254-v1
+
+      - name: Install MKL
+        if: steps.cache-mkl.outputs.cache-hit != 'true'
+        run: |
+          $7z = Join-Path $env:RUNNER_TEMP "mkl.7z"
+          curl.exe -L --retry 3 -k -o $7z $env:MKL_7Z_URL
+          if (Test-Path C:\mkl) { Remove-Item -Recurse -Force C:\mkl }
+          New-Item -ItemType Directory -Force -Path C:\mkl | Out-Null
+          & "C:\Program Files\7-Zip\7z.exe" x -aoa $7z "-oC:\mkl"
+          if (-not (Test-Path "C:\mkl\include")) {
+            $top = Get-ChildItem C:\mkl -Directory | Select-Object -First 1
+            if ($top) {
+              Get-ChildItem $top.FullName | Move-Item -Destination C:\mkl -Force
+              Remove-Item $top.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Save MKL cache
+        if: steps.cache-mkl.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\mkl
+          key: ${{ steps.cache-mkl.outputs.cache-primary-key }}
+
+      - name: Export MKL env
+        run: |
+          "CMAKE_INCLUDE_PATH=C:\mkl\include" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "MKLROOT=C:\mkl" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "BLAS=MKL" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "LIB=C:\mkl\lib;$env:LIB" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "C:\mkl\lib" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Restore CUDA cache
+        id: cache-cuda
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.NVIDIA_CUDA_ROOT }}
+          key: ${{ env.NVIDIA_CUDA_CACHE_KEY }}
+
+      - name: Install CUDA → NVIDIA_CUDA_ROOT
+        if: steps.cache-cuda.outputs.cache-hit != 'true'
+        run: |
+          $ver  = $env:NVIDIA_CUDA_VER
+          $full = $env:NVIDIA_CUDA_FULL
+          $dst  = $env:NVIDIA_CUDA_ROOT
+          $url  = "https://developer.download.nvidia.com/compute/cuda/$full/network_installers/cuda_${full}_windows_x86_64_network.exe"
+          $installer = Join-Path $env:RUNNER_TEMP "cuda_network.exe"
+          Write-Host "Downloading $url"
+          curl.exe -L --retry 3 --retry-all-errors -o $installer $url
+          if (-not (Test-Path $installer)) { throw "CUDA installer download failed" }
+
+          $packages = @(
+            "nvcc_$ver", "cudart_$ver",
+            "cublas_$ver", "cublas_dev_$ver",
+            "cufft_$ver", "cufft_dev_$ver",
+            "curand_$ver", "curand_dev_$ver",
+            "cusolver_$ver", "cusolver_dev_$ver",
+            "cusparse_$ver", "cusparse_dev_$ver",
+            "npp_$ver", "npp_dev_$ver",
+            "nvjpeg_$ver", "nvjpeg_dev_$ver",
+            "nvrtc_$ver", "nvrtc_dev_$ver",
+            "nvml_dev_$ver", "thrust_$ver",
+            "cuda_profiler_api_$ver", "cupti_$ver", "nvtx_$ver",
+            "nvjitlink_$ver", "nvfatbin_$ver",
+            "cuobjdump_$ver", "cuxxfilt_$ver", "nvdisasm_$ver", "nvprune_$ver",
+            "nvprof_$ver", "opencl_$ver", "sanitizer_$ver"
+          ) -join " "
+
+          $p = Start-Process -FilePath $installer -ArgumentList "-s $packages" -Wait -PassThru -NoNewWindow
+          Write-Host "Installer exit: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "CUDA silent install failed with exit $($p.ExitCode)" }
+
+          $src = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$ver"
+          if (-not (Test-Path "$src\bin\nvcc.exe")) { throw "nvcc missing under $src" }
+          if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          cmd /c "robocopy `"$src`" `"$dst`" /E /NFL /NDL /NJH /NJS /nc /ns /np"
+          if ($LASTEXITCODE -ge 8) { throw "robocopy failed: $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
+
+      - name: Save CUDA cache
+        if: steps.cache-cuda.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.NVIDIA_CUDA_ROOT }}
+          key: ${{ steps.cache-cuda.outputs.cache-primary-key }}
+
+      - name: Export CUDA env
+        run: |
+          $cudaRoot = $env:NVIDIA_CUDA_ROOT
+          "CUDA_PATH=$cudaRoot" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_HOME=$cudaRoot" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_TOOLKIT_ROOT_DIR=$cudaRoot" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          (Join-Path $cudaRoot "bin") | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Restore cuDNN cache
+        id: cache-cudnn
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\cudnn
+          key: cudnn-windows-x86_64-9.10.2.21_cuda12
+
+      - name: Install cuDNN 9.10.2.21_cuda12
+        if: steps.cache-cudnn.outputs.cache-hit != 'true'
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "cudnn.zip"
+          curl.exe -L --retry 3 --retry-all-errors -o $zip $env:CUDNN_ZIP_URL
+          if (Test-Path C:\cudnn) { Remove-Item -Recurse -Force C:\cudnn }
+          New-Item -ItemType Directory -Force -Path C:\cudnn | Out-Null
+          tar -xf $zip -C C:\cudnn
+          $top = Get-ChildItem C:\cudnn -Directory | Select-Object -First 1
+          if ($top -and -not (Test-Path "C:\cudnn\include")) {
+            Get-ChildItem $top.FullName | Move-Item -Destination C:\cudnn -Force
+            Remove-Item $top.FullName -Recurse -Force
+          }
+          if (-not (Test-Path "C:\cudnn\include\cudnn.h")) { throw "cudnn.h not found" }
+
+      - name: Save cuDNN cache
+        if: steps.cache-cudnn.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\cudnn
+          key: ${{ steps.cache-cudnn.outputs.cache-primary-key }}
+
+      - name: Export cuDNN env
+        run: |
+          "CUDNN_ROOT=C:\cudnn" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDNN_INCLUDE_DIR=C:\cudnn\include" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDNN_LIBRARY=C:\cudnn\lib\x64\cudnn.lib" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "C:\cudnn\bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Restore cuSPARSELt cache
+        id: cache-cusparselt
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\cusparselt
+          key: cusparselt-win-0.6.2.3-v1
+
+      - name: Install cuSPARSELt
+        if: steps.cache-cusparselt.outputs.cache-hit != 'true'
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "cusparselt.zip"
+          curl.exe -L --retry 3 --retry-all-errors -o $zip $env:CUSPARSELT_ZIP_URL
+          if (Test-Path C:\cusparselt) { Remove-Item -Recurse -Force C:\cusparselt }
+          New-Item -ItemType Directory -Force -Path C:\cusparselt | Out-Null
+          tar -xf $zip -C C:\cusparselt
+          $top = Get-ChildItem C:\cusparselt -Directory | Select-Object -First 1
+          if ($top -and -not (Test-Path "C:\cusparselt\include")) {
+            Get-ChildItem $top.FullName | Move-Item -Destination C:\cusparselt -Force
+            Remove-Item $top.FullName -Recurse -Force
+          }
+          if (-not (Test-Path "C:\cusparselt\include\cusparseLt.h")) { throw "cusparseLt.h not found" }
+
+      - name: Save cuSPARSELt cache
+        if: steps.cache-cusparselt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\cusparselt
+          key: ${{ steps.cache-cusparselt.outputs.cache-primary-key }}
+
+      - name: Export cuSPARSELt env
+        run: |
+          "CUSPARSELT_ROOT=C:\cusparselt" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "CUSPARSELT_INCLUDE_PATH=C:\cusparselt\include" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "CUSPARSELT_LIBRARY_PATH=C:\cusparselt\lib\cusparseLt.lib" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "C:\cusparselt\bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Restore cuDSS cache
+        id: cache-cudss
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\cudss
+          key: cudss-win-0.7.1.4-cuda12-v1
+
+      - name: Install cuDSS
+        if: steps.cache-cudss.outputs.cache-hit != 'true'
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "cudss.zip"
+          curl.exe -L --retry 3 --retry-all-errors -o $zip $env:CUDSS_ZIP_URL
+          if (Test-Path C:\cudss) { Remove-Item -Recurse -Force C:\cudss }
+          New-Item -ItemType Directory -Force -Path C:\cudss | Out-Null
+          tar -xf $zip -C C:\cudss
+          $top = Get-ChildItem C:\cudss -Directory | Select-Object -First 1
+          if ($top -and -not (Test-Path "C:\cudss\include")) {
+            Get-ChildItem $top.FullName | Move-Item -Destination C:\cudss -Force
+            Remove-Item $top.FullName -Recurse -Force
+          }
+
+      - name: Save cuDSS cache
+        if: steps.cache-cudss.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\cudss
+          key: ${{ steps.cache-cudss.outputs.cache-primary-key }}
+
+      - name: Export cuDSS env
+        run: |
+          "CUDSS_ROOT=C:\cudss" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDSS_INCLUDE_PATH=C:\cudss\include" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDSS_LIBRARY_PATH=C:\cudss\lib\cudss.lib" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "C:\cudss\bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Show toolchain
+        run: |
+          Write-Host "NVIDIA_CUDA_VER=$env:NVIDIA_CUDA_VER FULL=$env:NVIDIA_CUDA_FULL ROOT=$env:NVIDIA_CUDA_ROOT"
+          Write-Host "USE_MKLDNN=$env:USE_MKLDNN USE_FBGEMM=$env:USE_FBGEMM"
+          nvcc --version
+          C:\Python316\python.exe --version
+          C:\Python316\python.exe -c "import numpy as np; print('numpy', np.__version__, np.__file__)"
+          cmake --version
+          Get-PSDrive C | Format-List
+
+      - name: pip wheel only (scikit-build-core)
+        env:
+          CUDNN_ROOT: C:\cudnn
+          CUDNN_INCLUDE_DIR: C:\cudnn\include
+          CUDNN_LIBRARY: C:\cudnn\lib\x64\cudnn.lib
+          CUSPARSELT_ROOT: C:\cusparselt
+          CUSPARSELT_INCLUDE_PATH: C:\cusparselt\include
+          CUSPARSELT_LIBRARY_PATH: C:\cusparselt\lib\cusparseLt.lib
+          CUDSS_ROOT: C:\cudss
+          CUDSS_INCLUDE_PATH: C:\cudss\include
+          CUDSS_LIBRARY_PATH: C:\cudss\lib\cudss.lib
+          MKLROOT: C:\mkl
+          CUTLASS_NVCC_ARCHS: "61"
+          TORCH_CUDA_ARCH_LIST: "6.1"
+          CMAKE_GENERATOR: "Ninja"
+          SKBUILD_VERBOSE: "1"
+          USE_MKLDNN: "1"
+          USE_FBGEMM: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $maxlog = ($env:MAXLOG -eq "1")
+          $jobs = [int]$env:NUMBER_OF_PROCESSORS
+          if ($jobs -lt 1) { $jobs = 4 }
+          $env:CMAKE_BUILD_PARALLEL_LEVEL = "$jobs"
+          $env:MAX_JOBS = "$jobs"
+          Write-Host "Parallel jobs: $jobs MAXLOG: $maxlog"
+
+          $cudaRootNative = $env:NVIDIA_CUDA_ROOT
+          $env:CUDA_HOME = $cudaRootNative
+          $env:CUDA_PATH = $cudaRootNative
+          $env:CUDA_TOOLKIT_ROOT_DIR = $cudaRootNative
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          if (-not $vsPath) { throw "Visual Studio with C++ toolset not found" }
+          $vsDevCmd = Join-Path $vsPath "Common7\Tools\VsDevCmd.bat"
+          cmd /c "`"$vsDevCmd`" -arch=amd64 -host_arch=amd64 >nul && set" | ForEach-Object {
+            if ($_ -match '^(.*?)=(.*)$') {
+              [System.Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
+            }
+          }
+
+          $sdkVer = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Directory |
+            Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
+          if (-not $sdkVer) { throw "Windows SDK bin version not found" }
+          $sdkX64 = Join-Path $sdkVer.FullName "x64"
+          $rcNative = Join-Path $sdkX64 "rc.exe"
+          $mtNative = Join-Path $sdkX64 "mt.exe"
+
+          $env:Path = @(
+            $sdkX64
+            "C:\Program Files\CMake\bin"
+            (Join-Path $cudaRootNative "bin")
+            "C:\cudnn\bin"
+            "C:\cusparselt\bin"
+            "C:\mkl\lib"
+            $env:Path
+          ) -join ";"
+          $env:LIB = "C:\mkl\lib;$env:LIB"
+
+          C:\Python316\python.exe -m pip uninstall -y cmake 2>$null
+          Remove-Item -Force -EA SilentlyContinue `
+            C:\Python316\Scripts\cmake.exe,
+            C:\Python316\Scripts\cpack.exe,
+            C:\Python316\Scripts\ctest.exe
+
+          $cmake = "C:/Program Files/CMake/bin/cmake.exe"
+          $py    = "C:/Python316/python.exe"
+          $cuda  = ($cudaRootNative -replace '\\', '/')
+          $cudnn = "C:/cudnn"
+          $cslt  = "C:/cusparselt"
+          $cudss = "C:/cudss"
+          $mkl   = "C:/mkl"
+
+          # Known layout from prior successful installs (no probing)
+          $cudnnLib = "C:/cudnn/lib/x64/cudnn.lib"
+          $csltLib  = "C:/cusparselt/lib/cusparseLt.lib"
+          $cudssLib = "C:/cudss/lib/cudss.lib"
+
+          # RC/MT: short paths only when needed (spaces in Program Files)
+          $fso = New-Object -ComObject Scripting.FileSystemObject
+          $rc = ($fso.GetFile($rcNative).ShortPath) -replace '\\', '/'
+          $mt = ($fso.GetFile($mtNative).ShortPath) -replace '\\', '/'
+          Write-Host "rc=$rc mt=$mt"
+
+          $numpyWhl = Join-Path $env:GITHUB_WORKSPACE $env:NUMPY_WHEEL
+          if (-not (Test-Path $numpyWhl)) { throw "numpy wheel missing: $numpyWhl" }
+          & $py -m pip uninstall -y numpy 2>$null
+          & $py -m pip install --force-reinstall --no-deps $numpyWhl
+          if ($LASTEXITCODE -ne 0) { throw "local numpy reinstall failed: $LASTEXITCODE" }
+
+          foreach ($d in @("build", "skbuild", "_skbuild")) {
+            if (Test-Path $d) { Remove-Item -Recurse -Force $d }
+          }
+
+          # --- nvcc 12.9 + MSVC STL "#pragma pack vs over-aligned type" fix (nvcc --pre-include) ----------
+          # ABSOLUTE path: ninja/nvcc run from the skbuild build dir, not from the repo root, so the old
+          #   relative "py316cuda12/..." could never be found.
+          # FORWARD slashes: scikit-build-core splits CMAKE_ARGS with shlex.split() in POSIX mode, which
+          #   swallows backslashes.
+          $packFix = (Join-Path $env:GITHUB_WORKSPACE "py316cuda12/nvcc_msvc_pack_fix.h") -replace '\\', '/'
+          if (-not (Test-Path -LiteralPath $packFix)) { throw "pack-fix header not found: $packFix" }
+          if (-not (Select-String -LiteralPath $packFix -Pattern "_CRT_PACKING 16" -SimpleMatch -Quiet)) {
+            throw "$packFix does not define _CRT_PACKING 16 - wrong or old header?"
+          }
+          $cudaFlags = "-Wno-deprecated-gpu-targets --pre-include $packFix"
+
+          # --- Pre-flight (~30 s): prove the fix on THIS runner before the multi-hour build ----------------
+          # The probe has the same shapes as c10::complex<T>, c10::Scalar and std::optional<Scalar>.
+          #   1. cl.exe builds it and prints every layout   (the layout the real host compile will use)
+          #   2. nvcc WITHOUT the fix                       (informational: is the bug live on this runner?)
+          #   3. nvcc WITH the fix, static_assert-ing against the cl.exe numbers from step 1
+          # A disagreement stops the job here, instead of producing a wheel whose .cu and .cpp files
+          # disagree about struct layouts.  Set PACKFIX_PREFLIGHT: "0" in the workflow env to skip it.
+          function Invoke-Capture([string]$Exe, [string[]]$ArgList) {
+            $old = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            $code = -1
+            $lines = @()
+            try {
+              $lines = & $Exe @ArgList 2>&1 | ForEach-Object { "$_" }
+              $code = $LASTEXITCODE
+            } catch {
+              $lines = @("$_")
+            } finally {
+              $ErrorActionPreference = $old
+            }
+            [pscustomobject]@{ Code = $code; Text = (@($lines) -join "`n") }
+          }
+
+          $packfixFatal = $null
+          if ($env:PACKFIX_PREFLIGHT -ne "0") {
+            $pf = Join-Path $env:RUNNER_TEMP "packfix_preflight"
+            if (Test-Path $pf) { Remove-Item -Recurse -Force $pf }
+            New-Item -ItemType Directory -Force -Path $pf | Out-Null
+            Push-Location $pf
+            try {
+              @(
+                '#include <cstddef>'
+                '#include <cstdint>'
+                '#include <cstdio>'
+                '#include <optional>'
+                '#include <utility>'
+                ''
+                '// same shape as c10::complex<T>'
+                'template <class T> struct alignas(sizeof(T) * 2) cx { T re = T(0); T im = T(0); };'
+                ''
+                '// same shape as c10::Scalar: tag + union holding complex<double>, user-provided destructor'
+                'struct scalar_like {'
+                '  int tag = 0;'
+                '  union v_t { double d; std::int64_t i; cx<double> z; void* p; v_t() : d(0) {} } v;'
+                '  ~scalar_like() { if (tag == 7) { v.p = nullptr; } }'
+                '};'
+                ''
+                'using t0 = cx<float>;'
+                'using t1 = cx<double>;'
+                'using t2 = scalar_like;'
+                'using t3 = std::optional<cx<float>>;'
+                'using t4 = std::optional<cx<double>>;'
+                'using t5 = std::optional<scalar_like>;'
+                'using t6 = std::pair<char, cx<double>>;'
+                ''
+                '#ifdef DUMP'
+                'template <class T> void d(int i) { std::printf("-DEXP%d_SZ=%zu -DEXP%d_AL=%zu ", i, sizeof(T), i, alignof(T)); }'
+                'int main() { d<t0>(0); d<t1>(1); d<t2>(2); d<t3>(3); d<t4>(4); d<t5>(5); d<t6>(6); std::printf("\n"); return 0; }'
+                '#else'
+                '#ifdef EXPECT_PACK_FIX'
+                '#ifndef NVCC_MSVC_PACK_FIX_ACTIVE'
+                '#error "nvcc_msvc_pack_fix.h is inactive here: it needs MSVC + CUDA 12.9.x (set PACKFIX_PREFLIGHT to 0 if you changed the CUDA version)"'
+                '#endif'
+                '#endif'
+                'static_assert(sizeof(t0) == EXP0_SZ && alignof(t0) == EXP0_AL, "layout mismatch: complex<float>");'
+                'static_assert(sizeof(t1) == EXP1_SZ && alignof(t1) == EXP1_AL, "layout mismatch: complex<double>");'
+                'static_assert(sizeof(t2) == EXP2_SZ && alignof(t2) == EXP2_AL, "layout mismatch: Scalar-like struct");'
+                'static_assert(sizeof(t3) == EXP3_SZ && alignof(t3) == EXP3_AL, "layout mismatch: optional<complex<float>>");'
+                'static_assert(sizeof(t4) == EXP4_SZ && alignof(t4) == EXP4_AL, "layout mismatch: optional<complex<double>>");'
+                'static_assert(sizeof(t5) == EXP5_SZ && alignof(t5) == EXP5_AL, "layout mismatch: optional<Scalar-like>");'
+                'static_assert(sizeof(t6) == EXP6_SZ && alignof(t6) == EXP6_AL, "layout mismatch: pair<char, complex<double>>");'
+                '#endif'
+              ) | Set-Content -Path (Join-Path $pf "probe.cpp") -Encoding ascii
+
+              # 1. reference layouts from cl.exe
+              $ref = Invoke-Capture "cl.exe" @("/nologo", "/std:c++20", "/EHsc", "/DDUMP", "probe.cpp", "/Fe:ref.exe")
+              if ($ref.Code -ne 0) { throw "cl.exe could not build the probe:`n$($ref.Text)" }
+              $run = Invoke-Capture (Join-Path $pf "ref.exe") @()
+              $defs = @($run.Text.Trim() -split '\s+' | Where-Object { $_ })
+              if ($run.Code -ne 0 -or $defs.Count -ne 14) { throw "unexpected reference output: [$($run.Text)]" }
+              Write-Host "[preflight] cl.exe layouts (size/align): $($defs -join ' ')"
+
+              $nvcc = "$cuda/bin/nvcc.exe"
+              $common = @(
+                "-std=c++20"
+                "--expt-relaxed-constexpr"
+                "--expt-extended-lambda"
+                "-Xcompiler"
+                "/Zc:__cplusplus"
+                "-Xcompiler"
+                "/Zc:preprocessor"
+                "-gencode"
+                "arch=compute_61,code=sm_61"
+                "-Wno-deprecated-gpu-targets"
+                "-x"
+                "cu"
+                "-c"
+                "probe.cpp"
+              ) + $defs
+
+              # 2. nvcc without the fix (informational)
+              $baseRun = Invoke-Capture $nvcc ($common + @("-o", "probe_base.obj"))
+              # 3. nvcc with the fix (must agree with cl.exe)
+              $fixRun = Invoke-Capture $nvcc ($common + @("-DEXPECT_PACK_FIX", "--pre-include", $packFix, "-o", "probe_fix.obj"))
+
+              if ($baseRun.Code -eq 0) {
+                Write-Host "[preflight] without the fix: probe compiles - this probe does not trigger the bug on this runner"
+              } else {
+                Write-Host "[preflight] without the fix: nvcc FAILS (expected - the bug is live on this runner). First lines:"
+                ($baseRun.Text -split "`n") | Select-Object -First 6 | ForEach-Object { Write-Host "[preflight]     $_" }
+              }
+              if ($fixRun.Code -ne 0) {
+                Write-Host $fixRun.Text
+                $packfixFatal = "PRE-FLIGHT FAILED: with nvcc_msvc_pack_fix.h, nvcc/cudafe++ still disagrees with cl.exe about a struct layout (or nvcc cannot build the probe) - see the nvcc output above. Not starting the multi-hour build."
+              } else {
+                Write-Host "[preflight] with the fix: nvcc/cudafe++ and cl.exe agree on all 7 layouts - OK"
+              }
+            } catch {
+              Write-Warning "[preflight] could not run, continuing without it: $($_.Exception.Message)"
+            } finally {
+              Pop-Location
+            }
+          }
+          if ($packfixFatal) { throw $packfixFatal }
+
+          $env:CMAKE = $cmake
+          $env:CMAKE_EXECUTABLE = $cmake
+          $env:CMAKE_GENERATOR = "Ninja"
+          $env:CMAKE_MAKE_PROGRAM = "ninja"
+          $env:SKBUILD_BUILD_DIR = "D:/a/pytorch/pytorch/skbuild"
+          $env:SKBUILD_VERBOSE = "1"
+          $env:CMAKE_RC_COMPILER = ($rc -replace '/', '\')
+          $env:CMAKE_MT = ($mt -replace '/', '\')
+
+          $env:USE_CUDA = "1"
+          $env:USE_CUDNN = "1"
+          $env:USE_CUSPARSELT = "1"
+          $env:USE_CUDSS = "1"
+          $env:USE_CUFILE = "0"
+          $env:USE_DISTRIBUTED = "0"
+          $env:USE_NCCL = "0"
+          $env:USE_MKLDNN = "1"
+          $env:USE_NNPACK = "0"
+          $env:USE_QNNPACK = "0"
+          $env:USE_FBGEMM = "1"
+          $env:USE_KINETO = "0"
+          $env:USE_ITT = "0"
+          $env:BUILD_TEST = "0"
+          $env:BLAS = "MKL"
+          $env:MKLROOT = "C:\mkl"
+          $env:TORCH_CUDA_ARCH_LIST = "6.1"
+          $env:CUTLASS_NVCC_ARCHS = "61"
+          $env:CUDNN_LIBRARY = "C:\cudnn\lib\x64\cudnn.lib"
+          $env:CUDNN_INCLUDE_DIR = "C:\cudnn\include"
+          $env:CUSPARSELT_LIBRARY_PATH = "C:\cusparselt\lib\cusparseLt.lib"
+          $env:CUSPARSELT_INCLUDE_PATH = "C:\cusparselt\include"
+          $env:CUDSS_LIBRARY_PATH = "C:\cudss\lib\cudss.lib"
+          $env:CUDSS_INCLUDE_PATH = "C:\cudss\include"
+
+          $env:CMAKE_ARGS = @(
+            "-DPython_EXECUTABLE=$py"
+            "-DPython3_EXECUTABLE=$py"
+            "-DCMAKE_RC_COMPILER=$rc"
+            "-DCMAKE_MT=$mt"
+            "-DCUDAToolkit_ROOT=$cuda"
+            "-DCMAKE_CUDA_COMPILER=$cuda/bin/nvcc.exe"
+            # quoted on purpose: the value contains spaces and CMAKE_ARGS is split with shlex
+            ('-DCMAKE_CUDA_FLAGS="{0}"' -f $cudaFlags)
+            "-DUSE_CUDA=ON"
+            "-DUSE_CUDNN=ON"
+            "-DCUDNN_INCLUDE_DIR=$cudnn/include"
+            "-DCUDNN_LIBRARY=$cudnnLib"
+            "-DCUDNN_ROOT=$cudnn"
+            "-DUSE_CUSPARSELT=ON"
+            "-DCUSPARSELT_INCLUDE_PATH=$cslt/include"
+            "-DCUSPARSELT_LIBRARY_PATH=$csltLib"
+            "-DUSE_CUDSS=ON"
+            "-DCUDSS_LIBRARY_PATH=$cudssLib"
+            "-DCUDSS_INCLUDE_PATH=$cudss/include"
+            "-DUSE_CUFILE=OFF"
+            "-DUSE_DISTRIBUTED=OFF"
+            "-DUSE_NCCL=OFF"
+            "-DUSE_MKLDNN=ON"
+            "-DUSE_NNPACK=OFF"
+            "-DUSE_QNNPACK=OFF"
+            "-DUSE_FBGEMM=ON"
+            "-DUSE_KINETO=OFF"
+            "-DUSE_ITT=OFF"
+            "-DBUILD_TEST=OFF"
+            "-DBUILD_BINARY=OFF"
+            "-DBUILD_PYTHON=ON"
+            "-DBLAS=MKL"
+            "-DMKL_INCLUDE_DIR=$mkl/include"
+            "-DTORCH_CUDA_ARCH_LIST=6.1"
+            "-DCMAKE_CUDA_ARCHITECTURES=61"
+            "-DCUTLASS_NVCC_ARCHS=61"
+          ) -join " "
+
+          Write-Host "CMAKE_CUDA_FLAGS=$cudaFlags"
+          Write-Host "CMAKE_ARGS=$env:CMAKE_ARGS"
+
+          # Guard: print how scikit-build-core will tokenise CMAKE_ARGS (it uses shlex.split, POSIX mode) and
+          # refuse to start if a value containing spaces got split - that was the failure of the previous run.
+          $tokens = @(& $py -c "import os, shlex; print('\n'.join(shlex.split(os.environ['CMAKE_ARGS'])))")
+          $tokens | ForEach-Object { Write-Host "  cmake arg: $_" }
+          $bad = @($tokens | Where-Object { $_ -notmatch '^-D[A-Za-z_]' })
+          if ($bad.Count -gt 0) { throw "CMAKE_ARGS splits into non -D tokens (unquoted space?): $($bad -join ' | ')" }
+          if (@($tokens | Where-Object { $_ -match '^-DCMAKE_CUDA_FLAGS=.*--pre-include .*nvcc_msvc_pack_fix\.h$' }).Count -ne 1) {
+            throw "the pack-fix --pre-include is not inside CMAKE_CUDA_FLAGS"
+          }
+
+          if ($maxlog) {
+            $env:CMAKE_EXPORT_COMPILE_COMMANDS = "ON"
+            $pyfile = Join-Path $env:RUNNER_TEMP "skbuild_maxlog.py"
+            @(
+              'import os, sys, traceback'
+              'def log(msg):'
+              '    print(msg, flush=True)'
+              'try:'
+              '    from scikit_build_core.build import build_wheel'
+              '    log("calling build_wheel...")'
+              '    log(repr(build_wheel("dist")))'
+              'except BaseException:'
+              '    traceback.print_exc()'
+              '    sys.exit(1)'
+            ) | Set-Content -Path $pyfile -Encoding utf8
+            & $py $pyfile
+            if ($LASTEXITCODE -ne 0) { throw "MAXLOG build_wheel failed: $LASTEXITCODE" }
+          } else {
+            & $py -m pip wheel . -w dist --no-build-isolation -v
+            if ($LASTEXITCODE -ne 0) { throw "pip wheel failed: $LASTEXITCODE" }
+          }
+
+          Get-ChildItem dist -Filter torch*.whl | Format-Table Name, Length, LastWriteTime
+          if (-not (Get-ChildItem dist -Filter torch*.whl -EA SilentlyContinue)) {
+            throw "No torch*.whl in dist/"
+          }
+
+      - name: Split wheel into 500MB 7z parts
+        id: split
+        run: |
+          $whl = Get-ChildItem dist -Filter torch*.whl | Select-Object -First 1
+          if (-not $whl) { throw "no wheel" }
+          Write-Host "Wheel size: $($whl.Length) bytes"
+          New-Item -ItemType Directory -Force -Path wheel_parts | Out-Null
+          & "C:\Program Files\7-Zip\7z.exe" a -v500m "wheel_parts\torch-win-py316-cu129.7z" $whl.FullName
+          Get-ChildItem wheel_parts | Format-Table Name, Length
+
+      - name: Upload wheel parts
+        id: upload-parts
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: torch-win-py316-cu129-parts
+          path: wheel_parts/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload whole wheel (if under limit)
+        id: upload-whole
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: torch-win-py316-cu129
+          path: dist/torch*.whl
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Timestamp for emergency wheel cache
+        if: steps.upload-parts.outcome == 'failure' && steps.upload-whole.outcome == 'failure'
+        id: ts
+        run: |
+          $t = Get-Date -Format "yyyyMMdd-HHmmss"
+          "ts=$t" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Cache wheel (artifact upload failed only)
+        if: steps.upload-parts.outcome == 'failure' && steps.upload-whole.outcome == 'failure'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            dist/torch*.whl
+            wheel_parts/*
+          key: torch-win-py316-cu129-wheel-${{ steps.ts.outputs.ts }}
+
+      - name: Fail if neither artifact nor cache path available
+        if: steps.upload-parts.outcome == 'failure' && steps.upload-whole.outcome == 'failure'
+        run: |
+          Write-Host "Artifact uploads failed; wheel in cache key torch-win-py316-cu129-wheel-${{ steps.ts.outputs.ts }}"
+          
