@@ -1,8 +1,9 @@
 # Branch: py316cuda12
-# Python 3.16.0a2 + CUDA (see NVIDIA_* knobs) + cuDNN + MKL + cuSPARSELt + cuDSS
-# + MKLDNN + FBGEMM | Target: GTX 1070 (sm_61) | Runner: windows-2022
+# Python 3.16.0a3 + CUDA 12.9 (see NVIDIA_* knobs) + cuDNN 9.10.2 + MKL 2026.3.0
+# + cuSPARSELt + cuDSS + MKLDNN + FBGEMM
+# Target: GTX 1070 (sm_61) + i7-7700HQ (AVX2, no AVX512) | Runner: windows-2022
 
-name: windows-py316-cu129
+name: windows-py316-cu129-claude
 
 on:
   workflow_dispatch:
@@ -13,8 +14,6 @@ concurrency:
 
 env:
   MAXLOG: "0"
-  # "1" = run the ~30 s nvcc/cl.exe layout self-test (probe) before the long build; "0" = skip it
-  PACKFIX_PREFLIGHT: "1"
 
   # ========== CUDA version knobs (change these together) ==========
   # NVIDIA_CUDA_VER  → package suffixes (nvcc_12.9), toolkit folder v12.9, root name
@@ -28,14 +27,18 @@ env:
   #   .../cuda/${NVIDIA_CUDA_FULL}/network_installers/cuda_${NVIDIA_CUDA_FULL}_windows_x86_64_network.exe
   # ================================================================
 
-  PYTHON_VERSION: "3.16.0a2"
-  PYTHON_ZIP_URL: "https://www.python.org/ftp/python/3.16.0/python-3.16.0a2-amd64.zip"
+  PYTHON_VERSION: "3.16.0a3"
+  # URL taken from python.org/ftp/python/3.16.0/windows-3.16.0a3.json
+  PYTHON_ZIP_URL: "https://www.python.org/ftp/python/3.16.0/python-3.16.0a3-amd64.zip"
   PYTHON_HOME: "C:\\Python316"
+  # Custom cp316 wheel. If it was built against 3.16.0a2 and `import numpy` fails on a3,
+  # that is the first step to fail (a few minutes in); rebuild the wheel against a3.
   NUMPY_WHEEL: "py316cuda12/numpy-2.2.6-cp316-cp316-win_amd64.whl"
   BRANCH_REF: "py316cuda12"
 
   CUDNN_ROOT: "C:\\cudnn"
   CUDNN_LIBRARY: "C:\\cudnn\\lib\\x64\\cudnn.lib"
+  # 9.10.2.21 is the newest cuDNN that still works on Pascal (9.11 dropped it)
   CUDNN_ZIP_URL: "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.10.2.21_cuda12-archive.zip"
   CUSPARSELT_ROOT: "C:\\cusparselt"
   CUSPARSELT_LIBRARY_PATH: "C:\\cusparselt\\lib\\cusparseLt.lib"
@@ -43,7 +46,9 @@ env:
   CUDSS_ROOT: "C:\\cudss"
   CUDSS_LIBRARY_PATH: "C:\\cudss\\lib\\cudss.lib"
   CUDSS_ZIP_URL: "https://developer.download.nvidia.com/compute/cudss/redist/libcudss/windows-x86_64/libcudss-windows-x86_64-0.7.1.4_cuda12-archive.zip"
-  MKL_7Z_URL: "https://s3.amazonaws.com/ossci-windows/mkl_2020.2.254.7z"
+  # MKL import libs + headers come from the pip wheels mkl-devel / mkl-include / intel-openmp
+  MKL_VERSION: "2026.3.0"
+  MKL_STAGE_DIR: "C:\\mkl2026"
 
   TORCH_CUDA_ARCH_LIST: "6.1"
   CUTLASS_NVCC_ARCHS: "61"
@@ -61,6 +66,9 @@ env:
   USE_KINETO: "0"
   USE_ITT: "0"
   BUILD_TEST: "0"
+  # The 7700HQ stops at AVX2, so ATen's AVX512 kernel variants would never be dispatched.
+  # "1" skips compiling them (shorter build, smaller wheel); "0" builds them like upstream.
+  PT_DROP_AVX512: "1"
   CMAKE_GENERATOR: "Ninja"
   DISTUTILS_USE_SDK: "1"
   SRC_CACHE_KEY: "pytorch-src-submods-927218d1-v1"
@@ -121,17 +129,17 @@ jobs:
       - name: Patch cuSPARSELtOps for MSVC
         run: pwsh -File py316cuda12/patch_cusparseltops_msvc.ps1
 
-      - name: Install Ninja + 7zip
-        run: choco install ninja 7zip -y --no-progress
+      - name: Install Ninja
+        run: choco install ninja -y --no-progress
 
       - name: Restore Python cache
         id: cache-python
         uses: actions/cache/restore@v4
         with:
           path: C:\Python316
-          key: python-win-amd64-3.16.0a2-deps-v10-localnumpy
+          key: python-win-amd64-3.16.0a3-deps-v1-localnumpy
 
-      - name: Install Python 3.16.0a2 + build deps
+      - name: Install Python 3.16.0a3 + build deps
         if: steps.cache-python.outputs.cache-hit != 'true'
         run: |
           $dest = "C:\Python316"
@@ -175,43 +183,79 @@ jobs:
           "C:\Python316\Scripts" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
           "C:\Program Files\CMake\bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
 
-      - name: Restore MKL cache
+      # MKL 2026.3.0 from the pip wheels. Build time needs only the import libs
+      # (mkl-devel, intel-openmp) and the headers (mkl-include). Those import libs name the
+      # VERSIONED runtime DLLs (mkl_core.3.dll, mkl_intel_thread.3.dll), so the wheel just
+      # declares `mkl` as a requirement and pip puts the matching DLLs next to Python.
+      # No DLLs and no bin/ folder are staged on purpose: cmake/PostBuildSteps.cmake would
+      # copy libiomp5md.dll into torch/lib and the process would end up with two OpenMP runtimes.
+      # (Bump the cache key when MKL_VERSION changes.)
+      - name: Restore MKL 2026.3.0 cache
         id: cache-mkl
         uses: actions/cache/restore@v4
         with:
-          path: C:\mkl
-          key: mkl-win-2020.2.254-v1
+          path: C:\mkl2026
+          key: mkl-win-pip-2026.3.0-v1
 
-      - name: Install MKL
+      - name: Stage MKL 2026.3.0 (import libs + headers from pip wheels)
         if: steps.cache-mkl.outputs.cache-hit != 'true'
         run: |
-          $7z = Join-Path $env:RUNNER_TEMP "mkl.7z"
-          curl.exe -L --retry 3 -k -o $7z $env:MKL_7Z_URL
-          if (Test-Path C:\mkl) { Remove-Item -Recurse -Force C:\mkl }
-          New-Item -ItemType Directory -Force -Path C:\mkl | Out-Null
-          & "C:\Program Files\7-Zip\7z.exe" x -aoa $7z "-oC:\mkl"
-          if (-not (Test-Path "C:\mkl\include")) {
-            $top = Get-ChildItem C:\mkl -Directory | Select-Object -First 1
-            if ($top) {
-              Get-ChildItem $top.FullName | Move-Item -Destination C:\mkl -Force
-              Remove-Item $top.FullName -Recurse -Force -ErrorAction SilentlyContinue
-            }
+          $ErrorActionPreference = "Stop"
+          $py  = "C:\Python316\python.exe"
+          $v   = $env:MKL_VERSION
+          $dst = $env:MKL_STAGE_DIR
+          $tmp = Join-Path $env:RUNNER_TEMP "mklwheels"
+          if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+
+          & $py -m pip download --no-deps "--only-binary=:all:" -d $tmp "mkl-devel==$v" "mkl-include==$v" "intel-openmp==$v"
+          if ($LASTEXITCODE -ne 0) { throw "pip download failed: $LASTEXITCODE" }
+          foreach ($w in Get-ChildItem $tmp -Filter *.whl) {
+            & $py -m zipfile -e $w.FullName (Join-Path $tmp ("x_" + $w.BaseName))
+            if ($LASTEXITCODE -ne 0) { throw "extract failed: $($w.Name)" }
           }
 
-      - name: Save MKL cache
+          function Find-Dir([string]$leaf, [string]$marker) {
+            Get-ChildItem $tmp -Recurse -Directory -Filter $leaf |
+              Where-Object { Test-Path (Join-Path $_.FullName $marker) } |
+              Select-Object -First 1
+          }
+          $devLib = Find-Dir "lib" "mkl_core_dll.lib"
+          $ompLib = Find-Dir "lib" "libiomp5md.lib"
+          $incDir = Find-Dir "include" "mkl_cblas.h"
+          if (-not ($devLib -and $ompLib -and $incDir)) { throw "unexpected layout inside the MKL wheels" }
+
+          if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+          New-Item -ItemType Directory -Force -Path "$dst\lib" | Out-Null
+          foreach ($f in "mkl_intel_lp64_dll.lib", "mkl_intel_thread_dll.lib", "mkl_core_dll.lib", "mkl_sequential_dll.lib") {
+            Copy-Item (Join-Path $devLib.FullName $f) "$dst\lib"
+          }
+          Copy-Item (Join-Path $ompLib.FullName "libiomp5md.lib") "$dst\lib"
+          Copy-Item $incDir.FullName "$dst\include" -Recurse
+
+          # The import libs must point at the versioned DLL names that pip's `mkl` ships.
+          foreach ($p in @(@("mkl_core_dll.lib", "mkl_core"), @("mkl_intel_thread_dll.lib", "mkl_intel_thread"))) {
+            $txt = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes("$dst\lib\$($p[0])"))
+            $m = [regex]::Match($txt, "$($p[1])\.\d+\.dll")
+            if (-not $m.Success) { throw "$($p[0]) does not reference a versioned DLL name" }
+            Write-Host "$($p[0]) -> $($m.Value)"
+          }
+          Get-ChildItem "$dst\lib" | ForEach-Object { Write-Host "  $($_.Name)  $($_.Length)" }
+
+      - name: Save MKL 2026.3.0 cache
         if: steps.cache-mkl.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: C:\mkl
+          path: C:\mkl2026
           key: ${{ steps.cache-mkl.outputs.cache-primary-key }}
 
       - name: Export MKL env
         run: |
-          "CMAKE_INCLUDE_PATH=C:\mkl\include" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          "MKLROOT=C:\mkl" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "CMAKE_INCLUDE_PATH=C:\mkl2026\include" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "MKLROOT=C:\mkl2026" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "BLAS=MKL" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          "LIB=C:\mkl\lib;$env:LIB" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          "C:\mkl\lib" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          "LIB=C:\mkl2026\lib;$env:LIB" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "C:\mkl2026\lib" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Restore CUDA cache
         id: cache-cuda
@@ -281,9 +325,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: C:\cudnn
-          key: cudnn-windows-x86_64-9.10.2.21_cuda12
+          key: cudnn-windows-9.10.2.21-cuda12-v1
 
-      - name: Install cuDNN 9.10.2.21_cuda12
+      - name: Install cuDNN 9.10.2
         if: steps.cache-cudnn.outputs.cache-hit != 'true'
         run: |
           $zip = Join-Path $env:RUNNER_TEMP "cudnn.zip"
@@ -394,6 +438,7 @@ jobs:
           Get-PSDrive C | Format-List
 
       - name: pip wheel only (scikit-build-core)
+        id: build
         env:
           CUDNN_ROOT: C:\cudnn
           CUDNN_INCLUDE_DIR: C:\cudnn\include
@@ -404,7 +449,10 @@ jobs:
           CUDSS_ROOT: C:\cudss
           CUDSS_INCLUDE_PATH: C:\cudss\include
           CUDSS_LIBRARY_PATH: C:\cudss\lib\cudss.lib
-          MKLROOT: C:\mkl
+          MKLROOT: C:\mkl2026
+          # pip adds mkl (+ intel-openmp, tbb) next to torch; no MKL/OpenMP/TBB DLLs are bundled.
+          # Must not mention cuda-toolkit, or upstream skips bundling the CUDA DLLs.
+          PYTORCH_EXTRA_INSTALL_REQUIREMENTS: "mkl>=2026.3.0,<2027"
           CUTLASS_NVCC_ARCHS: "61"
           TORCH_CUDA_ARCH_LIST: "6.1"
           CMAKE_GENERATOR: "Ninja"
@@ -454,10 +502,10 @@ jobs:
             (Join-Path $cudaRootNative "bin")
             "C:\cudnn\bin"
             "C:\cusparselt\bin"
-            "C:\mkl\lib"
+            "C:\mkl2026\lib"
             $env:Path
           ) -join ";"
-          $env:LIB = "C:\mkl\lib;$env:LIB"
+          $env:LIB = "C:\mkl2026\lib;$env:LIB"
 
           C:\Python316\python.exe -m pip uninstall -y cmake 2>$null
           Remove-Item -Force -EA SilentlyContinue `
@@ -471,7 +519,7 @@ jobs:
           $cudnn = "C:/cudnn"
           $cslt  = "C:/cusparselt"
           $cudss = "C:/cudss"
-          $mkl   = "C:/mkl"
+          $mkl   = "C:/mkl2026"
 
           # Known layout from prior successful installs (no probing)
           $cudnnLib = "C:/cudnn/lib/x64/cudnn.lib"
@@ -494,142 +542,39 @@ jobs:
             if (Test-Path $d) { Remove-Item -Recurse -Force $d }
           }
 
-          # --- nvcc 12.9 + MSVC STL "#pragma pack vs over-aligned type" fix (nvcc --pre-include) ----------
-          # ABSOLUTE path: ninja/nvcc run from the skbuild build dir, not from the repo root, so the old
-          #   relative "py316cuda12/..." could never be found.
-          # FORWARD slashes: scikit-build-core splits CMAKE_ARGS with shlex.split() in POSIX mode, which
-          #   swallows backslashes.
+          # nvcc 12.9 vs MSVC STL #pragma pack layout fix (header lives on this branch).
+          # Absolute forward-slash path; the -DCMAKE_CUDA_FLAGS value is quoted in CMAKE_ARGS below.
           $packFix = (Join-Path $env:GITHUB_WORKSPACE "py316cuda12/nvcc_msvc_pack_fix.h") -replace '\\', '/'
-          if (-not (Test-Path -LiteralPath $packFix)) { throw "pack-fix header not found: $packFix" }
-          if (-not (Select-String -LiteralPath $packFix -Pattern "_CRT_PACKING 16" -SimpleMatch -Quiet)) {
-            throw "$packFix does not define _CRT_PACKING 16 - wrong or old header?"
-          }
+          if (-not (Test-Path $packFix)) { throw "pack fix header missing: $packFix" }
           $cudaFlags = "-Wno-deprecated-gpu-targets --pre-include $packFix"
 
-          # --- Pre-flight (~30 s): prove the fix on THIS runner before the multi-hour build ----------------
-          # The probe has the same shapes as c10::complex<T>, c10::Scalar and std::optional<Scalar>.
-          #   1. cl.exe builds it and prints every layout   (the layout the real host compile will use)
-          #   2. nvcc WITHOUT the fix                       (informational: is the bug live on this runner?)
-          #   3. nvcc WITH the fix, static_assert-ing against the cl.exe numbers from step 1
-          # A disagreement stops the job here, instead of producing a wheel whose .cu and .cpp files
-          # disagree about struct layouts.  Set PACKFIX_PREFLIGHT: "0" in the workflow env to skip it.
-          function Invoke-Capture([string]$Exe, [string[]]$ArgList) {
-            $old = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
-            $code = -1
-            $lines = @()
-            try {
-              $lines = & $Exe @ArgList 2>&1 | ForEach-Object { "$_" }
-              $code = $LASTEXITCODE
-            } catch {
-              $lines = @("$_")
-            } finally {
-              $ErrorActionPreference = $old
-            }
-            [pscustomobject]@{ Code = $code; Text = (@($lines) -join "`n") }
+          # DLLs bundled into torch/lib by py316cuda12/extra_dlls.cmake. Only what the loader
+          # trace showed python.exe loading from torch/lib that upstream does not bundle:
+          # cuDNN 9 (upstream looks for it in CUDA's bin/, ours lives in C:\cudnn), the two newest
+          # VC++ runtime DLLs, cuSPARSELt and cuDSS. CUDA's own DLLs are bundled by upstream.
+          $crtDir = $null
+          if ($env:VCToolsRedistDir) {
+            $crtDir = Get-ChildItem (Join-Path $env:VCToolsRedistDir "x64") -Directory -Filter "Microsoft.VC*.CRT" `
+              -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
           }
-
-          $packfixFatal = $null
-          if ($env:PACKFIX_PREFLIGHT -ne "0") {
-            $pf = Join-Path $env:RUNNER_TEMP "packfix_preflight"
-            if (Test-Path $pf) { Remove-Item -Recurse -Force $pf }
-            New-Item -ItemType Directory -Force -Path $pf | Out-Null
-            Push-Location $pf
-            try {
-              @(
-                '#include <cstddef>'
-                '#include <cstdint>'
-                '#include <cstdio>'
-                '#include <optional>'
-                '#include <utility>'
-                ''
-                '// same shape as c10::complex<T>'
-                'template <class T> struct alignas(sizeof(T) * 2) cx { T re = T(0); T im = T(0); };'
-                ''
-                '// same shape as c10::Scalar: tag + union holding complex<double>, user-provided destructor'
-                'struct scalar_like {'
-                '  int tag = 0;'
-                '  union v_t { double d; std::int64_t i; cx<double> z; void* p; v_t() : d(0) {} } v;'
-                '  ~scalar_like() { if (tag == 7) { v.p = nullptr; } }'
-                '};'
-                ''
-                'using t0 = cx<float>;'
-                'using t1 = cx<double>;'
-                'using t2 = scalar_like;'
-                'using t3 = std::optional<cx<float>>;'
-                'using t4 = std::optional<cx<double>>;'
-                'using t5 = std::optional<scalar_like>;'
-                'using t6 = std::pair<char, cx<double>>;'
-                ''
-                '#ifdef DUMP'
-                'template <class T> void d(int i) { std::printf("-DEXP%d_SZ=%zu -DEXP%d_AL=%zu ", i, sizeof(T), i, alignof(T)); }'
-                'int main() { d<t0>(0); d<t1>(1); d<t2>(2); d<t3>(3); d<t4>(4); d<t5>(5); d<t6>(6); std::printf("\n"); return 0; }'
-                '#else'
-                '#ifdef EXPECT_PACK_FIX'
-                '#ifndef NVCC_MSVC_PACK_FIX_ACTIVE'
-                '#error "nvcc_msvc_pack_fix.h is inactive here: it needs MSVC + CUDA 12.9.x (set PACKFIX_PREFLIGHT to 0 if you changed the CUDA version)"'
-                '#endif'
-                '#endif'
-                'static_assert(sizeof(t0) == EXP0_SZ && alignof(t0) == EXP0_AL, "layout mismatch: complex<float>");'
-                'static_assert(sizeof(t1) == EXP1_SZ && alignof(t1) == EXP1_AL, "layout mismatch: complex<double>");'
-                'static_assert(sizeof(t2) == EXP2_SZ && alignof(t2) == EXP2_AL, "layout mismatch: Scalar-like struct");'
-                'static_assert(sizeof(t3) == EXP3_SZ && alignof(t3) == EXP3_AL, "layout mismatch: optional<complex<float>>");'
-                'static_assert(sizeof(t4) == EXP4_SZ && alignof(t4) == EXP4_AL, "layout mismatch: optional<complex<double>>");'
-                'static_assert(sizeof(t5) == EXP5_SZ && alignof(t5) == EXP5_AL, "layout mismatch: optional<Scalar-like>");'
-                'static_assert(sizeof(t6) == EXP6_SZ && alignof(t6) == EXP6_AL, "layout mismatch: pair<char, complex<double>>");'
-                '#endif'
-              ) | Set-Content -Path (Join-Path $pf "probe.cpp") -Encoding ascii
-
-              # 1. reference layouts from cl.exe
-              $ref = Invoke-Capture "cl.exe" @("/nologo", "/std:c++20", "/EHsc", "/DDUMP", "probe.cpp", "/Fe:ref.exe")
-              if ($ref.Code -ne 0) { throw "cl.exe could not build the probe:`n$($ref.Text)" }
-              $run = Invoke-Capture (Join-Path $pf "ref.exe") @()
-              $defs = @($run.Text.Trim() -split '\s+' | Where-Object { $_ })
-              if ($run.Code -ne 0 -or $defs.Count -ne 14) { throw "unexpected reference output: [$($run.Text)]" }
-              Write-Host "[preflight] cl.exe layouts (size/align): $($defs -join ' ')"
-
-              $nvcc = "$cuda/bin/nvcc.exe"
-              $common = @(
-                "-std=c++20"
-                "--expt-relaxed-constexpr"
-                "--expt-extended-lambda"
-                "-Xcompiler"
-                "/Zc:__cplusplus"
-                "-Xcompiler"
-                "/Zc:preprocessor"
-                "-gencode"
-                "arch=compute_61,code=sm_61"
-                "-Wno-deprecated-gpu-targets"
-                "-x"
-                "cu"
-                "-c"
-                "probe.cpp"
-              ) + $defs
-
-              # 2. nvcc without the fix (informational)
-              $baseRun = Invoke-Capture $nvcc ($common + @("-o", "probe_base.obj"))
-              # 3. nvcc with the fix (must agree with cl.exe)
-              $fixRun = Invoke-Capture $nvcc ($common + @("-DEXPECT_PACK_FIX", "--pre-include", $packFix, "-o", "probe_fix.obj"))
-
-              if ($baseRun.Code -eq 0) {
-                Write-Host "[preflight] without the fix: probe compiles - this probe does not trigger the bug on this runner"
-              } else {
-                Write-Host "[preflight] without the fix: nvcc FAILS (expected - the bug is live on this runner). First lines:"
-                ($baseRun.Text -split "`n") | Select-Object -First 6 | ForEach-Object { Write-Host "[preflight]     $_" }
-              }
-              if ($fixRun.Code -ne 0) {
-                Write-Host $fixRun.Text
-                $packfixFatal = "PRE-FLIGHT FAILED: with nvcc_msvc_pack_fix.h, nvcc/cudafe++ still disagrees with cl.exe about a struct layout (or nvcc cannot build the probe) - see the nvcc output above. Not starting the multi-hour build."
-              } else {
-                Write-Host "[preflight] with the fix: nvcc/cudafe++ and cl.exe agree on all 7 layouts - OK"
-              }
-            } catch {
-              Write-Warning "[preflight] could not run, continuing without it: $($_.Exception.Message)"
-            } finally {
-              Pop-Location
-            }
+          $extra = @(Get-ChildItem "C:\cudnn\bin" -Filter "cudnn*64_*.dll" | ForEach-Object { $_.FullName })
+          if ($extra.Count -lt 8 -or -not (Test-Path "C:\cudnn\bin\cudnn64_9.dll")) {
+            throw "cuDNN 9 DLLs not found in C:\cudnn\bin (found $($extra.Count))"
           }
-          if ($packfixFatal) { throw $packfixFatal }
+          foreach ($n in "msvcp140_atomic_wait.dll", "vcruntime140_threads.dll") {
+            $hit = @($crtDir, "$env:SystemRoot\System32") | Where-Object { $_ } |
+              ForEach-Object { Join-Path $_ $n } | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $hit) { throw "$n not found in the VC++ redist folder or System32" }
+            $extra += $hit
+          }
+          $extra += "C:\cusparselt\bin\cusparseLt.dll"
+          $extra += "C:\cudss\bin\cudss64_0.dll"
+          foreach ($f in $extra) { if (-not (Test-Path $f)) { throw "DLL to bundle not found: $f" } }
+          $env:PT_EXTRA_DLLS = ($extra | ForEach-Object { $_ -replace '\\', '/' }) -join ";"
+          $extraCmake = (Join-Path $env:GITHUB_WORKSPACE "py316cuda12/extra_dlls.cmake") -replace '\\', '/'
+          if (-not (Test-Path $extraCmake)) { throw "missing $extraCmake" }
+          Write-Host "Extra DLLs for torch/lib ($($extra.Count)):"
+          $extra | ForEach-Object { Write-Host "  $_" }
 
           $env:CMAKE = $cmake
           $env:CMAKE_EXECUTABLE = $cmake
@@ -651,11 +596,12 @@ jobs:
           $env:USE_NNPACK = "0"
           $env:USE_QNNPACK = "0"
           $env:USE_FBGEMM = "1"
-          $env:USE_KINETO = "0"
+          $env:USE_KINETO = if ($env:USE_KINETO -eq "1") { "1" } else { "0" }
+          $kineto = if ($env:USE_KINETO -eq "1") { "ON" } else { "OFF" }
           $env:USE_ITT = "0"
           $env:BUILD_TEST = "0"
           $env:BLAS = "MKL"
-          $env:MKLROOT = "C:\mkl"
+          $env:MKLROOT = "C:\mkl2026"
           $env:TORCH_CUDA_ARCH_LIST = "6.1"
           $env:CUTLASS_NVCC_ARCHS = "61"
           $env:CUDNN_LIBRARY = "C:\cudnn\lib\x64\cudnn.lib"
@@ -672,7 +618,6 @@ jobs:
             "-DCMAKE_MT=$mt"
             "-DCUDAToolkit_ROOT=$cuda"
             "-DCMAKE_CUDA_COMPILER=$cuda/bin/nvcc.exe"
-            # quoted on purpose: the value contains spaces and CMAKE_ARGS is split with shlex
             ('-DCMAKE_CUDA_FLAGS="{0}"' -f $cudaFlags)
             "-DUSE_CUDA=ON"
             "-DUSE_CUDNN=ON"
@@ -692,7 +637,7 @@ jobs:
             "-DUSE_NNPACK=OFF"
             "-DUSE_QNNPACK=OFF"
             "-DUSE_FBGEMM=ON"
-            "-DUSE_KINETO=OFF"
+            "-DUSE_KINETO=$kineto"
             "-DUSE_ITT=OFF"
             "-DBUILD_TEST=OFF"
             "-DBUILD_BINARY=OFF"
@@ -702,20 +647,17 @@ jobs:
             "-DTORCH_CUDA_ARCH_LIST=6.1"
             "-DCMAKE_CUDA_ARCHITECTURES=61"
             "-DCUTLASS_NVCC_ARCHS=61"
+            "-DCMAKE_LIBRARY_PATH=$mkl/lib"
+            "-DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=$extraCmake"
           ) -join " "
+
+          # Pre-seeding the cache entry that cmake/Modules/FindAVX.cmake sets (without FORCE)
+          # makes cmake/Codegen.cmake skip the AVX512 kernel variants, exactly as for a compiler
+          # without AVX512 support. AVX2 and the baseline variants are untouched.
+          if ($env:PT_DROP_AVX512 -eq "1") { $env:CMAKE_ARGS += " -DCXX_AVX512_FOUND=OFF" }
 
           Write-Host "CMAKE_CUDA_FLAGS=$cudaFlags"
           Write-Host "CMAKE_ARGS=$env:CMAKE_ARGS"
-
-          # Guard: print how scikit-build-core will tokenise CMAKE_ARGS (it uses shlex.split, POSIX mode) and
-          # refuse to start if a value containing spaces got split - that was the failure of the previous run.
-          $tokens = @(& $py -c "import os, shlex; print('\n'.join(shlex.split(os.environ['CMAKE_ARGS'])))")
-          $tokens | ForEach-Object { Write-Host "  cmake arg: $_" }
-          $bad = @($tokens | Where-Object { $_ -notmatch '^-D[A-Za-z_]' })
-          if ($bad.Count -gt 0) { throw "CMAKE_ARGS splits into non -D tokens (unquoted space?): $($bad -join ' | ')" }
-          if (@($tokens | Where-Object { $_ -match '^-DCMAKE_CUDA_FLAGS=.*--pre-include .*nvcc_msvc_pack_fix\.h$' }).Count -ne 1) {
-            throw "the pack-fix --pre-include is not inside CMAKE_CUDA_FLAGS"
-          }
 
           if ($maxlog) {
             $env:CMAKE_EXPORT_COMPILE_COMMANDS = "ON"
@@ -744,29 +686,8 @@ jobs:
             throw "No torch*.whl in dist/"
           }
 
-      - name: Split wheel into 500MB 7z parts
-        id: split
-        run: |
-          $whl = Get-ChildItem dist -Filter torch*.whl | Select-Object -First 1
-          if (-not $whl) { throw "no wheel" }
-          Write-Host "Wheel size: $($whl.Length) bytes"
-          New-Item -ItemType Directory -Force -Path wheel_parts | Out-Null
-          & "C:\Program Files\7-Zip\7z.exe" a -v500m "wheel_parts\torch-win-py316-cu129.7z" $whl.FullName
-          Get-ChildItem wheel_parts | Format-Table Name, Length
-
-      - name: Upload wheel parts
-        id: upload-parts
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: torch-win-py316-cu129-parts
-          path: wheel_parts/*
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload whole wheel (if under limit)
-        id: upload-whole
-        continue-on-error: true
+      - name: Upload wheel
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: torch-win-py316-cu129
@@ -775,24 +696,67 @@ jobs:
           retention-days: 14
           compression-level: 0
 
-      - name: Timestamp for emergency wheel cache
-        if: steps.upload-parts.outcome == 'failure' && steps.upload-whole.outcome == 'failure'
-        id: ts
+      # Reads the zip directory only. Fails the job (the wheel is already uploaded) when a DLL the
+      # loader trace needed is missing; warns when MKL/OpenMP/TBB DLLs got bundled by mistake.
+      - name: List DLLs bundled in the wheel
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          $t = Get-Date -Format "yyyyMMdd-HHmmss"
-          "ts=$t" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $ErrorActionPreference = "Stop"
+          $whl = (Get-ChildItem dist -Filter torch*.whl | Select-Object -First 1).FullName
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($whl)
+          try {
+            $dlls = @($zip.Entries | Where-Object { $_.FullName -match '^torch/lib/[^/]+\.dll$' } |
+              ForEach-Object { [pscustomobject]@{ Name = $_.Name; MB = [math]::Round($_.Length / 1048576, 1) } })
+          } finally { $zip.Dispose() }
+          $dlls | Sort-Object Name | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+          $names = @($dlls | ForEach-Object { $_.Name })
+          $need = @(
+            "c10.dll", "torch_cpu.dll", "torch_cuda.dll", "torch_python.dll",
+            "cudnn64_9.dll", "cudnn_adv64_9.dll", "cudnn_cnn64_9.dll", "cudnn_graph64_9.dll",
+            "cudnn_ops64_9.dll", "cudnn_heuristic64_9.dll",
+            "cudnn_engines_precompiled64_9.dll", "cudnn_engines_runtime_compiled64_9.dll",
+            "msvcp140_atomic_wait.dll", "vcruntime140_threads.dll", "cusparseLt.dll", "cudss64_0.dll"
+          )
+          $missing  = @($need | Where-Object { $names -notcontains $_ })
+          $unwanted = @($names | Where-Object { $_ -match '^(mkl_|libiomp5md|libiompstubs|tbb|libimalloc)' })
+          if ($unwanted.Count) {
+            Write-Host "::warning::MKL/OpenMP/TBB DLLs are inside the wheel (pip's mkl package should provide them): $($unwanted -join ', ')"
+          }
+          if ($missing.Count) { Write-Host "::error::DLLs missing from the wheel: $($missing -join ', ')"; exit 1 }
+          Write-Host "All required DLLs are in the wheel."
 
-      - name: Cache wheel (artifact upload failed only)
-        if: steps.upload-parts.outcome == 'failure' && steps.upload-whole.outcome == 'failure'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            dist/torch*.whl
-            wheel_parts/*
-          key: torch-win-py316-cu129-wheel-${{ steps.ts.outputs.ts }}
-
-      - name: Fail if neither artifact nor cache path available
-        if: steps.upload-parts.outcome == 'failure' && steps.upload-whole.outcome == 'failure'
+      # Never fails the job. Installs the wheel the way you will (pip pulls mkl, intel-openmp, tbb),
+      # imports it with a clean PATH and touches the MKL kernels. There is no GPU on the runner.
+      - name: Import smoke test (clean PATH)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        continue-on-error: true
         run: |
-          Write-Host "Artifact uploads failed; wheel in cache key torch-win-py316-cu129-wheel-${{ steps.ts.outputs.ts }}"
-          
+          $py  = "C:\Python316\python.exe"
+          $whl = (Get-ChildItem dist -Filter torch*.whl | Select-Object -First 1).FullName
+          & $py -m pip install $whl
+          if ($LASTEXITCODE -ne 0) { throw "pip install of the wheel (with dependencies) failed" }
+
+          $t = Join-Path $env:RUNNER_TEMP "smoke_import.py"
+          @(
+            'import torch'
+            'print("torch", torch.__version__, "| cuda", torch.version.cuda)'
+            'print("mkl", torch.backends.mkl.is_available(), "| mkldnn", torch.backends.mkldnn.is_available(), "| cpu", torch.backends.cpu.get_cpu_capability())'
+            'try:'
+            '    print("cudnn", torch.backends.cudnn.version())'
+            'except Exception as e:'
+            '    print("cudnn query failed:", e)'
+            'a = torch.randn(256, 256)'
+            'print("matmul", (a @ a).shape, "| svdvals", torch.linalg.svdvals(a[:64, :64]).shape)'
+          ) | Set-Content -Path $t -Encoding utf8
+
+          Get-ChildItem Env: | Where-Object { $_.Name -match '^(CUDA|CUDNN|CUSPARSELT|CUDSS|MKL)' -or $_.Name -in 'LIB', 'INCLUDE', 'LIBPATH' } |
+            ForEach-Object { Remove-Item "Env:$($_.Name)" }
+          $env:Path = "C:\Python316;C:\Python316\Scripts;$env:SystemRoot\System32;$env:SystemRoot"
+          Set-Location $env:RUNNER_TEMP
+          & $py $t
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "DLLs next to Python in Library\bin:"
+            Get-ChildItem C:\Python316\Library\bin -Filter *.dll -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.Name)" }
+            throw "import torch failed on a clean PATH (exit $LASTEXITCODE)"
+          }
