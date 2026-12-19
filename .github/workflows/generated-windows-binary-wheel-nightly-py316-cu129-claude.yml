@@ -2,6 +2,7 @@
 # Python 3.16.0a3 + CUDA 12.9 (see NVIDIA_* knobs) + cuDNN 9.10.2 + MKL 2026.3.0
 # + cuSPARSELt + cuDSS + MKLDNN + FBGEMM
 # Target: GTX 1070 (sm_61) + i7-7700HQ (AVX2, no AVX512) | Runner: windows-2022
+# sccache uses the GitHub Actions cache backend (latest sccache via mozilla-actions/sccache-action)
 
 name: windows-py316-cu129-claude
 
@@ -83,6 +84,9 @@ env:
   CMAKE_GENERATOR: "Ninja"
   DISTUTILS_USE_SDK: "1"
   SRC_CACHE_KEY: "pytorch-src-submods-927218d1-v1"
+
+  # sccache + GitHub Actions cache backend
+  SCCACHE_GHA_ENABLED: "on"
 
 jobs:
   build:
@@ -469,55 +473,26 @@ jobs:
           cmake --version
           Get-PSDrive C | Format-List
 
-      - name: Install sccache
-        uses: nick-fields/retry@7152eba30c6575329ac0576536151aca5a72780e # v3.0.0
+      # ---------- sccache (latest) + GitHub Actions cache backend ----------
+      - name: Install sccache (latest)
+        uses: mozilla-actions/sccache-action@v0.0.11
+        # omit "version" → always the newest release
+
+      - name: Export GHA cache credentials for sccache
+        uses: actions/github-script@v7
         with:
-          timeout_minutes: 5
-          max_attempts: 3
-          retry_wait_seconds: 90
-          shell: pwsh
-          command: |
-            $ErrorActionPreference = "Stop"
-            $SCCACHE_VERSION = "0.21.0"
-            $LOCAL_PATH = "$env:RUNNER_TEMP\sccache"
-            $SCCACHE_EXE = Join-Path $LOCAL_PATH "sccache.exe"
+          script: |
+            core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+            core.exportVariable('ACTIONS_CACHE_SERVICE_V2', 'true');
+            core.exportVariable('SCCACHE_GHA_ENABLED', 'on');
+            // Optional: change this string to invalidate the entire sccache GHA namespace
+            // core.exportVariable('SCCACHE_GHA_VERSION', 'pytorch-win-py316-cu129-v1');
 
-            New-Item -ItemType Directory -Force -Path $LOCAL_PATH | Out-Null
-
-            $DOWNLOAD_SCCACHE = $true
-            if (Test-Path $SCCACHE_EXE) {
-              $localVersion = (& $SCCACHE_EXE --version 2>$null | Select-String -Pattern '\d+\.\d+\.\d+' | ForEach-Object { $_.Matches.Value })
-              if ($localVersion -eq $SCCACHE_VERSION) {
-                $DOWNLOAD_SCCACHE = $false
-              }
-            }
-
-            if ($DOWNLOAD_SCCACHE) {
-              $zip = Join-Path $env:RUNNER_TEMP "sccache.zip"
-              $url = "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-x86_64-pc-windows-msvc.zip"
-              Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-              Expand-Archive -Path $zip -DestinationPath $LOCAL_PATH -Force
-              # Binary is usually inside a versioned folder after extraction
-              $found = Get-ChildItem -Path $LOCAL_PATH -Recurse -Filter "sccache.exe" | Select-Object -First 1
-              if ($found -and $found.FullName -ne $SCCACHE_EXE) {
-                Copy-Item $found.FullName $SCCACHE_EXE -Force
-              }
-              Remove-Item $zip -Force -ErrorAction SilentlyContinue
-            }
-
-            # GHA cache backend (SCCACHE_USE_GHA is true)
-            "ACTIONS_CACHE_URL=$env:ACTIONS_CACHE_URL" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            "ACTIONS_RUNTIME_TOKEN=$env:ACTIONS_RUNTIME_TOKEN" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            "SCCACHE_GHA_ENABLED=on" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-            # Make sccache available to later steps
-            $LOCAL_PATH | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-
-          
       - name: pip wheel only (scikit-build-core)
         id: build
         env:
-          SCCACHE_USE_GHA: true
+          SCCACHE_GHA_ENABLED: "on"
           CUDNN_ROOT: C:\cudnn
           CUDNN_INCLUDE_DIR: C:\cudnn\include
           CUDNN_LIBRARY: C:\cudnn\lib\x64\cudnn.lib
@@ -730,6 +705,14 @@ jobs:
             "-DCUDAToolkit_ROOT=$cuda"
             "-DCMAKE_CUDA_COMPILER=$cuda/bin/nvcc.exe"
             ('-DCMAKE_CUDA_FLAGS="{0}"' -f $cudaFlags)
+
+            # sccache as compiler launcher (required — PyTorch does not auto-detect it)
+            "-DCMAKE_C_COMPILER_LAUNCHER=sccache"
+            "-DCMAKE_CXX_COMPILER_LAUNCHER=sccache"
+            "-DCMAKE_CUDA_COMPILER_LAUNCHER=sccache"
+            # PCH + sccache is historically flaky with MSVC
+            "-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON"
+
             "-DUSE_CUDA=ON"
             "-DUSE_CUDNN=ON"
             "-DCUDNN_INCLUDE_DIR=$cudnn/include"
@@ -765,6 +748,7 @@ jobs:
 
           Write-Host "CMAKE_CUDA_FLAGS=$cudaFlags"
           Write-Host "CMAKE_ARGS=$env:CMAKE_ARGS"
+          Write-Host "sccache version: $(sccache --version 2>&1)"
 
           if ($maxlog) {
             $env:CMAKE_EXPORT_COMPILE_COMMANDS = "ON"
@@ -792,6 +776,10 @@ jobs:
           if (-not (Get-ChildItem dist -Filter torch*.whl -EA SilentlyContinue)) {
             throw "No torch*.whl in dist/"
           }
+
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats
 
       - name: Upload wheel
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
