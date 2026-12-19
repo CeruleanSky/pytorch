@@ -9,7 +9,8 @@
 #
 # The workflow lists only DLLs that the loader trace (cbdlog) showed python.exe
 # loading from torch/lib and that upstream does not bundle: the eight cuDNN 9
-# DLLs, cuSPARSELt, cuDSS and the two newest VC++ runtime DLLs.
+# DLLs, the two newest VC++ runtime DLLs, and (when USE_CUSPARSELT / USE_CUDSS
+# are "1") cuSPARSELt and cuDSS, which the workflow looks up by searching.
 #
 # A missing file stops the configure step at once, so a typo costs minutes
 # instead of the multi-hour compile.
