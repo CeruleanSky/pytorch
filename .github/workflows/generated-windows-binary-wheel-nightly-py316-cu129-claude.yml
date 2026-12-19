@@ -79,7 +79,7 @@ env:
   BUILD_TEST: "0"
   # The 7700HQ stops at AVX2, so ATen's AVX512 kernel variants would never be dispatched.
   # "1" skips compiling them (shorter build, smaller wheel); "0" builds them like upstream.
-  PT_DROP_AVX512: "1"
+  PT_DROP_AVX512: "0"
   CMAKE_GENERATOR: "Ninja"
   DISTUTILS_USE_SDK: "1"
   SRC_CACHE_KEY: "pytorch-src-submods-927218d1-v1"
@@ -469,9 +469,55 @@ jobs:
           cmake --version
           Get-PSDrive C | Format-List
 
+      - name: Install sccache
+        uses: nick-fields/retry@7152eba30c6575329ac0576536151aca5a72780e # v3.0.0
+        with:
+          timeout_minutes: 5
+          max_attempts: 3
+          retry_wait_seconds: 90
+          shell: pwsh
+          command: |
+            $ErrorActionPreference = "Stop"
+            $SCCACHE_VERSION = "0.21.0"
+            $LOCAL_PATH = "$env:RUNNER_TEMP\sccache"
+            $SCCACHE_EXE = Join-Path $LOCAL_PATH "sccache.exe"
+
+            New-Item -ItemType Directory -Force -Path $LOCAL_PATH | Out-Null
+
+            $DOWNLOAD_SCCACHE = $true
+            if (Test-Path $SCCACHE_EXE) {
+              $localVersion = (& $SCCACHE_EXE --version 2>$null | Select-String -Pattern '\d+\.\d+\.\d+' | ForEach-Object { $_.Matches.Value })
+              if ($localVersion -eq $SCCACHE_VERSION) {
+                $DOWNLOAD_SCCACHE = $false
+              }
+            }
+
+            if ($DOWNLOAD_SCCACHE) {
+              $zip = Join-Path $env:RUNNER_TEMP "sccache.zip"
+              $url = "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-x86_64-pc-windows-msvc.zip"
+              Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+              Expand-Archive -Path $zip -DestinationPath $LOCAL_PATH -Force
+              # Binary is usually inside a versioned folder after extraction
+              $found = Get-ChildItem -Path $LOCAL_PATH -Recurse -Filter "sccache.exe" | Select-Object -First 1
+              if ($found -and $found.FullName -ne $SCCACHE_EXE) {
+                Copy-Item $found.FullName $SCCACHE_EXE -Force
+              }
+              Remove-Item $zip -Force -ErrorAction SilentlyContinue
+            }
+
+            # GHA cache backend (SCCACHE_USE_GHA is true)
+            "ACTIONS_CACHE_URL=$env:ACTIONS_CACHE_URL" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "ACTIONS_RUNTIME_TOKEN=$env:ACTIONS_RUNTIME_TOKEN" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "SCCACHE_GHA_ENABLED=on" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+            # Make sccache available to later steps
+            $LOCAL_PATH | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+          
       - name: pip wheel only (scikit-build-core)
         id: build
         env:
+          SCCACHE_USE_GHA: true
           CUDNN_ROOT: C:\cudnn
           CUDNN_INCLUDE_DIR: C:\cudnn\include
           CUDNN_LIBRARY: C:\cudnn\lib\x64\cudnn.lib
