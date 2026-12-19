@@ -3,7 +3,7 @@
 # + cuSPARSELt + cuDSS + MKLDNN + FBGEMM
 # Target: GTX 1070 (sm_61) + i7-7700HQ (AVX2, no AVX512) | Runner: windows-2022
 
-name: windows-py316-cu129
+name: windows-py316-cu129-claude
 
 on:
   workflow_dispatch:
