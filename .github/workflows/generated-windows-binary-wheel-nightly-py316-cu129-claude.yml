@@ -3,7 +3,7 @@
 # + cuSPARSELt + cuDSS + MKLDNN + FBGEMM
 # Target: GTX 1070 (sm_61) + i7-7700HQ (AVX2, no AVX512) | Runner: windows-2022
 
-name: windows-py316-cu129-claude
+name: windows-py316-cu129
 
 on:
   workflow_dispatch:
@@ -27,12 +27,17 @@ env:
   #   .../cuda/${NVIDIA_CUDA_FULL}/network_installers/cuda_${NVIDIA_CUDA_FULL}_windows_x86_64_network.exe
   # ================================================================
 
+  # The interpreter zip is https://www.python.org/ftp/python/3.16.0/python-<PYTHON_VERSION>[t]-amd64.zip
+  # (names checked against python.org/ftp/python/3.16.0/windows-3.16.0a3.json).
   PYTHON_VERSION: "3.16.0a3"
-  # URL taken from python.org/ftp/python/3.16.0/windows-3.16.0a3.json
-  PYTHON_ZIP_URL: "https://www.python.org/ftp/python/3.16.0/python-3.16.0a3-amd64.zip"
+  # "1" = the free-threaded build of the same alpha (python-3.16.0a3t-amd64.zip, wheel tag cp316t).
+  # Then NUMPY_WHEEL must be a cp316t numpy wheel. Experimental: nothing here can check that
+  # PyTorch's build scripts cope with a free-threaded 3.16 on Windows.
+  PYTHON_FREE_THREADED: "0"
   PYTHON_HOME: "C:\\Python316"
-  # Custom cp316 wheel. If it was built against 3.16.0a2 and `import numpy` fails on a3,
-  # that is the first step to fail (a few minutes in); rebuild the wheel against a3.
+  # Custom numpy wheel. cp316 for the normal interpreter, cp316t for PYTHON_FREE_THREADED=1.
+  # If it was built against 3.16.0a2 and `import numpy` fails on a3, that is the first step
+  # to fail (a few minutes in); rebuild the wheel against a3.
   NUMPY_WHEEL: "py316cuda12/numpy-2.2.6-cp316-cp316-win_amd64.whl"
   BRANCH_REF: "py316cuda12"
 
@@ -45,7 +50,11 @@ env:
   CUSPARSELT_ZIP_URL: "https://developer.download.nvidia.com/compute/cusparselt/redist/libcusparse_lt/windows-x86_64/libcusparse_lt-windows-x86_64-0.6.2.3-archive.zip"
   CUDSS_ROOT: "C:\\cudss"
   CUDSS_LIBRARY_PATH: "C:\\cudss\\lib\\cudss.lib"
-  CUDSS_ZIP_URL: "https://developer.download.nvidia.com/compute/cudss/redist/libcudss/windows-x86_64/libcudss-windows-x86_64-0.7.1.4_cuda12-archive.zip"
+  # Every cuDSS since 0.2.0 supports Pascal (NVIDIA release notes; the 1.0 docs say "all SM starting
+  # with Pascal"). Windows CUDA 12 archives exist for 1.0.0.35, 0.8.0.10 and 0.7.1.4, and PyTorch
+  # main has code for all three. 1.0 needs NVRTC when it loads (torch/lib already holds it) and
+  # JIT-compiles a few kernels on first use; CUDSS_JIT_DISABLE=1 at run time turns that off.
+  CUDSS_VERSION: "1.0.0.35"
   # MKL import libs + headers come from the pip wheels mkl-devel / mkl-include / intel-openmp
   MKL_VERSION: "2026.3.0"
   MKL_STAGE_DIR: "C:\\mkl2026"
@@ -54,6 +63,8 @@ env:
   CUTLASS_NVCC_ARCHS: "61"
   USE_CUDA: "1"
   USE_CUDNN: "1"
+  # cuSPARSELt needs compute capability 8.0 or newer (NVIDIA docs), so it can never run on a GTX 1070.
+  # "0" skips the download, the compile-time use and the ~230 MB DLL in the wheel.
   USE_CUSPARSELT: "1"
   USE_CUDSS: "1"
   USE_CUFILE: "0"
@@ -137,17 +148,27 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: C:\Python316
-          key: python-win-amd64-3.16.0a3-deps-v1-localnumpy
+          key: python-win-amd64-${{ env.PYTHON_VERSION }}${{ env.PYTHON_FREE_THREADED == '1' && 't' || '' }}-deps-v1-localnumpy
 
-      - name: Install Python 3.16.0a3 + build deps
+      - name: Install Python ${{ env.PYTHON_VERSION }}${{ env.PYTHON_FREE_THREADED == '1' && 't' || '' }} + build deps
         if: steps.cache-python.outputs.cache-hit != 'true'
         run: |
           $dest = "C:\Python316"
           New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $ft  = if ($env:PYTHON_FREE_THREADED -eq "1") { "t" } else { "" }
+          $rel = [regex]::Match($env:PYTHON_VERSION, '^\d+\.\d+\.\d+').Value
+          $url = "https://www.python.org/ftp/python/$rel/python-$($env:PYTHON_VERSION)${ft}-amd64.zip"
+          Write-Host "Interpreter zip: $url"
           $zip = Join-Path $env:RUNNER_TEMP "python316.zip"
-          Invoke-WebRequest -Uri $env:PYTHON_ZIP_URL -OutFile $zip
+          Invoke-WebRequest -Uri $url -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath $dest -Force
           if (-not (Test-Path "$dest\python.exe")) { throw "python.exe missing under $dest" }
+          # The free-threaded zip also ships its interpreter as python.exe (windows-3.16.0a3.json),
+          # so every later step is unchanged. Stop here if the zip is not the kind that was asked for.
+          $gilOff = (& "$dest\python.exe" -c "import sysconfig; print(int(bool(sysconfig.get_config_var('Py_GIL_DISABLED'))))").Trim()
+          $want = if ($ft -eq "t") { "1" } else { "0" }
+          if ($gilOff -ne $want) { throw "Py_GIL_DISABLED is $gilOff but PYTHON_FREE_THREADED=$env:PYTHON_FREE_THREADED" }
+          & "$dest\python.exe" -VV
           & "$dest\python.exe" -m ensurepip --upgrade
           & "$dest\python.exe" -m pip install -U pip setuptools wheel build ninja `
             "scikit-build-core>=1.1.1" "packaging>=24.2" `
@@ -357,6 +378,7 @@ jobs:
           "C:\cudnn\bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Restore cuSPARSELt cache
+        if: env.USE_CUSPARSELT == '1'
         id: cache-cusparselt
         uses: actions/cache/restore@v4
         with:
@@ -364,7 +386,7 @@ jobs:
           key: cusparselt-win-0.6.2.3-v1
 
       - name: Install cuSPARSELt
-        if: steps.cache-cusparselt.outputs.cache-hit != 'true'
+        if: env.USE_CUSPARSELT == '1' && steps.cache-cusparselt.outputs.cache-hit != 'true'
         run: |
           $zip = Join-Path $env:RUNNER_TEMP "cusparselt.zip"
           curl.exe -L --retry 3 --retry-all-errors -o $zip $env:CUSPARSELT_ZIP_URL
@@ -377,15 +399,17 @@ jobs:
             Remove-Item $top.FullName -Recurse -Force
           }
           if (-not (Test-Path "C:\cusparselt\include\cusparseLt.h")) { throw "cusparseLt.h not found" }
+          Get-ChildItem C:\cusparselt -Recurse -File | ForEach-Object { Write-Host ("  {0}  {1}" -f $_.FullName, $_.Length) }
 
       - name: Save cuSPARSELt cache
-        if: steps.cache-cusparselt.outputs.cache-hit != 'true'
+        if: env.USE_CUSPARSELT == '1' && steps.cache-cusparselt.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: C:\cusparselt
           key: ${{ steps.cache-cusparselt.outputs.cache-primary-key }}
 
       - name: Export cuSPARSELt env
+        if: env.USE_CUSPARSELT == '1'
         run: |
           "CUSPARSELT_ROOT=C:\cusparselt" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "CUSPARSELT_INCLUDE_PATH=C:\cusparselt\include" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
@@ -393,17 +417,21 @@ jobs:
           "C:\cusparselt\bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Restore cuDSS cache
+        if: env.USE_CUDSS == '1'
         id: cache-cudss
         uses: actions/cache/restore@v4
         with:
           path: C:\cudss
-          key: cudss-win-0.7.1.4-cuda12-v1
+          key: cudss-win-${{ env.CUDSS_VERSION }}-cuda12-v1
 
-      - name: Install cuDSS
-        if: steps.cache-cudss.outputs.cache-hit != 'true'
+      - name: Install cuDSS ${{ env.CUDSS_VERSION }}
+        if: env.USE_CUDSS == '1' && steps.cache-cudss.outputs.cache-hit != 'true'
         run: |
+          $url = "https://developer.download.nvidia.com/compute/cudss/redist/libcudss/windows-x86_64/libcudss-windows-x86_64-$($env:CUDSS_VERSION)_cuda12-archive.zip"
+          Write-Host "cuDSS archive: $url"
           $zip = Join-Path $env:RUNNER_TEMP "cudss.zip"
-          curl.exe -L --retry 3 --retry-all-errors -o $zip $env:CUDSS_ZIP_URL
+          curl.exe -L --fail --retry 3 --retry-all-errors -o $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "cuDSS download failed (curl exit $LASTEXITCODE): $url" }
           if (Test-Path C:\cudss) { Remove-Item -Recurse -Force C:\cudss }
           New-Item -ItemType Directory -Force -Path C:\cudss | Out-Null
           tar -xf $zip -C C:\cudss
@@ -412,15 +440,18 @@ jobs:
             Get-ChildItem $top.FullName | Move-Item -Destination C:\cudss -Force
             Remove-Item $top.FullName -Recurse -Force
           }
+          if (-not (Test-Path "C:\cudss\include\cudss.h")) { throw "cudss.h not found" }
+          Get-ChildItem C:\cudss -Recurse -File | ForEach-Object { Write-Host ("  {0}  {1}" -f $_.FullName, $_.Length) }
 
       - name: Save cuDSS cache
-        if: steps.cache-cudss.outputs.cache-hit != 'true'
+        if: env.USE_CUDSS == '1' && steps.cache-cudss.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: C:\cudss
           key: ${{ steps.cache-cudss.outputs.cache-primary-key }}
 
       - name: Export cuDSS env
+        if: env.USE_CUDSS == '1'
         run: |
           "CUDSS_ROOT=C:\cudss" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "CUDSS_INCLUDE_PATH=C:\cudss\include" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
@@ -431,6 +462,7 @@ jobs:
         run: |
           Write-Host "NVIDIA_CUDA_VER=$env:NVIDIA_CUDA_VER FULL=$env:NVIDIA_CUDA_FULL ROOT=$env:NVIDIA_CUDA_ROOT"
           Write-Host "USE_MKLDNN=$env:USE_MKLDNN USE_FBGEMM=$env:USE_FBGEMM"
+          Write-Host "USE_CUSPARSELT=$env:USE_CUSPARSELT USE_CUDSS=$env:USE_CUDSS CUDSS_VERSION=$env:CUDSS_VERSION PYTHON_FREE_THREADED=$env:PYTHON_FREE_THREADED"
           nvcc --version
           C:\Python316\python.exe --version
           C:\Python316\python.exe -c "import numpy as np; print('numpy', np.__version__, np.__file__)"
@@ -552,6 +584,24 @@ jobs:
           # trace showed python.exe loading from torch/lib that upstream does not bundle:
           # cuDNN 9 (upstream looks for it in CUDA's bin/, ours lives in C:\cudnn), the two newest
           # VC++ runtime DLLs, cuSPARSELt and cuDSS. CUDA's own DLLs are bundled by upstream.
+          #
+          # The NVIDIA redist archives do not agree on where a DLL sits (bin\ or lib\), so the
+          # vendor DLLs are searched for, and when something is missing the whole folder is listed.
+          function Show-Tree([string]$root) {
+            Write-Host "Files under ${root}:"
+            Get-ChildItem -Path $root -Recurse -File -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Host ("  {0}  {1}" -f $_.FullName, $_.Length) }
+          }
+          function Assert-File([string]$path, [string]$root) {
+            if (-not (Test-Path $path)) { Show-Tree $root; throw "expected file missing: $path" }
+          }
+          function Find-VendorDll([string]$root, [string]$pattern) {
+            $hit = Get-ChildItem -Path $root -Recurse -File -Filter $pattern -ErrorAction SilentlyContinue |
+              Sort-Object Name -Descending | Select-Object -First 1
+            if (-not $hit) { Show-Tree $root; throw "no $pattern under $root" }
+            return $hit.FullName
+          }
+
           $crtDir = $null
           if ($env:VCToolsRedistDir) {
             $crtDir = Get-ChildItem (Join-Path $env:VCToolsRedistDir "x64") -Directory -Filter "Microsoft.VC*.CRT" `
@@ -567,14 +617,30 @@ jobs:
             if (-not $hit) { throw "$n not found in the VC++ redist folder or System32" }
             $extra += $hit
           }
-          $extra += "C:\cusparselt\bin\cusparseLt.dll"
-          $extra += "C:\cudss\bin\cudss64_0.dll"
+          if ($env:USE_CUSPARSELT -eq "1") {
+            Assert-File "C:\cusparselt\include\cusparseLt.h" "C:\cusparselt"
+            Assert-File $csltLib "C:\cusparselt"
+            $extra += Find-VendorDll "C:\cusparselt" "cusparseLt*.dll"
+          }
+          if ($env:USE_CUDSS -eq "1") {
+            Assert-File "C:\cudss\include\cudss.h" "C:\cudss"
+            Assert-File $cudssLib "C:\cudss"
+            $extra += Find-VendorDll "C:\cudss" "cudss64_*.dll"
+          }
           foreach ($f in $extra) { if (-not (Test-Path $f)) { throw "DLL to bundle not found: $f" } }
           $env:PT_EXTRA_DLLS = ($extra | ForEach-Object { $_ -replace '\\', '/' }) -join ";"
           $extraCmake = (Join-Path $env:GITHUB_WORKSPACE "py316cuda12/extra_dlls.cmake") -replace '\\', '/'
           if (-not (Test-Path $extraCmake)) { throw "missing $extraCmake" }
           Write-Host "Extra DLLs for torch/lib ($($extra.Count)):"
           $extra | ForEach-Object { Write-Host "  $_" }
+
+          # cuSPARSELt / cuDSS CMake arguments follow the USE_CUSPARSELT / USE_CUDSS switches.
+          $csltArgs = if ($env:USE_CUSPARSELT -eq "1") {
+            @("-DUSE_CUSPARSELT=ON", "-DCUSPARSELT_INCLUDE_PATH=$cslt/include", "-DCUSPARSELT_LIBRARY_PATH=$csltLib")
+          } else { @("-DUSE_CUSPARSELT=OFF") }
+          $cudssArgs = if ($env:USE_CUDSS -eq "1") {
+            @("-DUSE_CUDSS=ON", "-DCUDSS_LIBRARY_PATH=$cudssLib", "-DCUDSS_INCLUDE_PATH=$cudss/include")
+          } else { @("-DUSE_CUDSS=OFF") }
 
           $env:CMAKE = $cmake
           $env:CMAKE_EXECUTABLE = $cmake
@@ -587,8 +653,7 @@ jobs:
 
           $env:USE_CUDA = "1"
           $env:USE_CUDNN = "1"
-          $env:USE_CUSPARSELT = "1"
-          $env:USE_CUDSS = "1"
+          # USE_CUSPARSELT and USE_CUDSS keep the values from the workflow env.
           $env:USE_CUFILE = "0"
           $env:USE_DISTRIBUTED = "0"
           $env:USE_NCCL = "0"
@@ -624,12 +689,8 @@ jobs:
             "-DCUDNN_INCLUDE_DIR=$cudnn/include"
             "-DCUDNN_LIBRARY=$cudnnLib"
             "-DCUDNN_ROOT=$cudnn"
-            "-DUSE_CUSPARSELT=ON"
-            "-DCUSPARSELT_INCLUDE_PATH=$cslt/include"
-            "-DCUSPARSELT_LIBRARY_PATH=$csltLib"
-            "-DUSE_CUDSS=ON"
-            "-DCUDSS_LIBRARY_PATH=$cudssLib"
-            "-DCUDSS_INCLUDE_PATH=$cudss/include"
+            $csltArgs
+            $cudssArgs
             "-DUSE_CUFILE=OFF"
             "-DUSE_DISTRIBUTED=OFF"
             "-DUSE_NCCL=OFF"
@@ -690,7 +751,7 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: torch-win-py316-cu129
+          name: torch-win-py316${{ env.PYTHON_FREE_THREADED == '1' && 't' || '' }}-cu129
           path: dist/torch*.whl
           if-no-files-found: error
           retention-days: 14
@@ -716,9 +777,14 @@ jobs:
             "cudnn64_9.dll", "cudnn_adv64_9.dll", "cudnn_cnn64_9.dll", "cudnn_graph64_9.dll",
             "cudnn_ops64_9.dll", "cudnn_heuristic64_9.dll",
             "cudnn_engines_precompiled64_9.dll", "cudnn_engines_runtime_compiled64_9.dll",
-            "msvcp140_atomic_wait.dll", "vcruntime140_threads.dll", "cusparseLt.dll", "cudss64_0.dll"
+            "msvcp140_atomic_wait.dll", "vcruntime140_threads.dll", "nvrtc64_120_0.dll"
           )
+          # Versioned names (cuDSS 1.0 loads NVRTC and its builtins when the library loads).
+          $needRe = @('^nvrtc-builtins64_\d+\.dll$')
+          if ($env:USE_CUSPARSELT -eq "1") { $needRe += '^cusparseLt.*\.dll$' }
+          if ($env:USE_CUDSS -eq "1")      { $needRe += '^cudss64_\d+\.dll$' }
           $missing  = @($need | Where-Object { $names -notcontains $_ })
+          $missing += @($needRe | Where-Object { $re = $_; -not ($names | Where-Object { $_ -match $re }) })
           $unwanted = @($names | Where-Object { $_ -match '^(mkl_|libiomp5md|libiompstubs|tbb|libimalloc)' })
           if ($unwanted.Count) {
             Write-Host "::warning::MKL/OpenMP/TBB DLLs are inside the wheel (pip's mkl package should provide them): $($unwanted -join ', ')"
