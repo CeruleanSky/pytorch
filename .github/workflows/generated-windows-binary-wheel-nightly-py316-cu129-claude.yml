@@ -478,6 +478,14 @@ jobs:
         uses: mozilla-actions/sccache-action@v0.0.11
         # omit "version" → always the newest release
 
+      - name: Put sccache on PATH
+        run: |
+          if (-not $env:SCCACHE_PATH) { throw "SCCACHE_PATH missing" }
+          $dir = Split-Path -Parent $env:SCCACHE_PATH
+          $dir | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          Write-Host "sccache at: $env:SCCACHE_PATH"
+          & $env:SCCACHE_PATH --version
+
       - name: Export GHA cache credentials for sccache
         uses: actions/github-script@v7
         with:
