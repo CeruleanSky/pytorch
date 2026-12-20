@@ -513,7 +513,7 @@ jobs:
           MKLROOT: C:\mkl2026
           # pip adds mkl (+ intel-openmp, tbb) next to torch; no MKL/OpenMP/TBB DLLs are bundled.
           # Must not mention cuda-toolkit, or upstream skips bundling the CUDA DLLs.
-          PYTORCH_EXTRA_INSTALL_REQUIREMENTS: "mkl>=2026.3.0,<2027"
+          PYTORCH_EXTRA_INSTALL_REQUIREMENTS: "mkl>=2026.3.0"
           CUTLASS_NVCC_ARCHS: "61"
           TORCH_CUDA_ARCH_LIST: "6.1"
           CMAKE_GENERATOR: "Ninja"
