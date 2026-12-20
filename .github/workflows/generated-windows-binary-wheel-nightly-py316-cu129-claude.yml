@@ -609,10 +609,10 @@ jobs:
           if (-not (Test-Path $packFix)) { throw "pack fix header missing: $packFix" }
           $cudaFlags = "-Wno-deprecated-gpu-targets --pre-include $packFix"
 
-          # DLLs bundled into torch/lib by py316cuda12/extra_dlls.cmake. Only what the loader
-          # trace showed python.exe loading from torch/lib that upstream does not bundle:
-          # cuDNN 9 (upstream looks for it in CUDA's bin/, ours lives in C:\cudnn), the two newest
-          # VC++ runtime DLLs, cuSPARSELt and cuDSS. CUDA's own DLLs are bundled by upstream.
+          # DLLs bundled into torch/lib by py316cuda12/extra_dlls.cmake: the two newest VC++ runtime
+          # DLLs, cuSPARSELt and cuDSS. CUDA's own DLLs are bundled by upstream.
+          # cuDNN is built against (header + import library in C:\cudnn) but its DLLs are NOT bundled:
+          # at run time torch loads the cuDNN 9 that is installed on the machine (cuda-pathfinder).
           #
           # The NVIDIA redist archives do not agree on where a DLL sits (bin\ or lib\), so the
           # vendor DLLs are searched for, and when something is missing the whole folder is listed.
@@ -636,10 +636,8 @@ jobs:
             $crtDir = Get-ChildItem (Join-Path $env:VCToolsRedistDir "x64") -Directory -Filter "Microsoft.VC*.CRT" `
               -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
           }
-          $extra = @(Get-ChildItem "C:\cudnn\bin" -Filter "cudnn*64_*.dll" | ForEach-Object { $_.FullName })
-          if ($extra.Count -lt 8 -or -not (Test-Path "C:\cudnn\bin\cudnn64_9.dll")) {
-            throw "cuDNN 9 DLLs not found in C:\cudnn\bin (found $($extra.Count))"
-          }
+          Assert-File $cudnnLib "C:\cudnn"
+          $extra = @()
           foreach ($n in "msvcp140_atomic_wait.dll", "vcruntime140_threads.dll") {
             $hit = @($crtDir, "$env:SystemRoot\System32") | Where-Object { $_ } |
               ForEach-Object { Join-Path $_ $n } | Where-Object { Test-Path $_ } | Select-Object -First 1
@@ -816,9 +814,6 @@ jobs:
           $names = @($dlls | ForEach-Object { $_.Name })
           $need = @(
             "c10.dll", "torch_cpu.dll", "torch_cuda.dll", "torch_python.dll",
-            "cudnn64_9.dll", "cudnn_adv64_9.dll", "cudnn_cnn64_9.dll", "cudnn_graph64_9.dll",
-            "cudnn_ops64_9.dll", "cudnn_heuristic64_9.dll",
-            "cudnn_engines_precompiled64_9.dll", "cudnn_engines_runtime_compiled64_9.dll",
             "msvcp140_atomic_wait.dll", "vcruntime140_threads.dll", "nvrtc64_120_0.dll"
           )
           # Versioned names (cuDSS 1.0 loads NVRTC and its builtins when the library loads).
